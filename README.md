@@ -6,13 +6,22 @@ bar app on macOS. Runs on macOS and Linux.
 
 ## Install
 
-Download `bird-<version>-<target>.tar.gz` for your platform from the
-[latest release](https://github.com/alexvikman/bird/releases/latest), check it
-against `SHA256SUMS` (or `gh attestation verify <file> -R alexvikman/bird`),
-unpack it and run:
+**macOS:** download `Bird-<version>.pkg` from the
+[latest release](https://github.com/alexvikman/bird/releases/latest) and open
+it. That is the whole install: the package puts Bird.app in /Applications and
+sets up `~/.bird` with the latest PHP and Composer, DNS for `*.test`, the
+background service and the certificate authority. The package is not
+notarized, so macOS wants you to allow it first under System Settings →
+Privacy & Security → Open Anyway.
+
+**Linux, or macOS without the menu bar app:** download
+`bird-<version>-<target>.tar.gz`, check it against `SHA256SUMS` (or
+`gh attestation verify <file> -R alexvikman/bird`), unpack it and run
+`./bird install` (asks for sudo once).
+
+Then, with `~/.bird/bin` first on your `PATH`:
 
 ```bash
-./bird install          # CA, latest PHP, Composer, DNS, background service (asks for sudo once)
 cd ~/Code && bird park  # every folder in ~/Code is now <folder>.test
 cd my-app && bird isolate 8.3
 ```
@@ -113,15 +122,16 @@ bird import herd [--install-php]
 It reads `bird state` and makes every change through the normal `bird`
 commands, so it never edits Bird's files itself.
 
-Releases include Bird.app: unzip it into /Applications, and `bird self-update`
-keeps it up to date there. To build it yourself:
+The installer package puts it in /Applications, and `bird self-update` keeps
+it up to date there. To build it, and the package, yourself:
 
 ```bash
-app/build.sh   # builds app/build/Bird.app; move it to /Applications to use it
+app/build.sh       # builds app/build/Bird.app, with the bird command inside
+app/pkg/build.sh   # builds app/build/Bird-<version>.pkg from it
 ```
 
-Needs the Xcode command line tools (no Xcode). The app is signed ad hoc, which
-is enough on your own Mac; "Open menu bar app at login" is in Settings.
+Needs the Xcode command line tools (no Xcode) and cargo. The app is signed ad
+hoc, which is enough on your own Mac; "Open menu bar app at login" is in Settings.
 
 ## Files
 
