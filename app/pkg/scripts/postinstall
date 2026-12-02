@@ -44,14 +44,29 @@ as_user() {
 log "setting up $home/.bird for $user"
 as_user "$bird" install --user-only
 
-# DNS, the background service and trusting the certificate authority, with
-# the copy of bird this package just installed, which is still root's own.
+# Root runs only the bird this package was built with: a copy of its own,
+# checked against the checksum build.sh wrote into this script. Not the one in
+# /Applications as it is: any administrator account can change what is there
+# without a password, also between the package putting it there and this
+# line, and would then have its own program run as root.
+expected="@BIRD_SHA256@"
+private="$(/usr/bin/mktemp -d /private/tmp/bird-install.XXXXXXXX)"
+trap '/bin/rm -rf "$private"' EXIT
+/bin/cp "$bird" "$private/bird"
+actual="$(/usr/bin/shasum -a 256 "$private/bird" | /usr/bin/cut -d' ' -f1)"
+if [ "$actual" != "$expected" ]; then
+  log "$bird is not the one this package installed; not running it as root"
+  exit 1
+fi
+
+# DNS, the background service and trusting the certificate authority.
 log "setting up DNS, the service and the certificate authority"
-/usr/bin/env BIRD_HOME="$home/.bird" NO_COLOR=1 "$bird" system-install \
+/usr/bin/env BIRD_HOME="$home/.bird" NO_COLOR=1 "$private/bird" system-install \
   --user "$user" --group "$group" --home "$home"
 
 # Theirs, like an app dragged to /Applications, so `bird self-update` can
-# replace it later.
+# replace it later. Nothing runs it as root from here on: the service runs as
+# them, and installing the package again starts from its own copy as above.
 /usr/sbin/chown -R "$user" "$app"
 
 # Show Bird: the menu bar icon and, this once, its window.

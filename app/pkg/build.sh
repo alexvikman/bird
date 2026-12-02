@@ -28,9 +28,15 @@ ditto --noqtn "$app" "$work/root/Applications/Bird.app"
 pkgbuild --analyze --root "$work/root" "$work/component.plist" >/dev/null
 plutil -replace 0.BundleIsRelocatable -bool NO "$work/component.plist"
 plutil -replace 0.BundleIsVersionChecked -bool NO "$work/component.plist"
+# The script runs bird as root, and only the one in this package: it gets
+# that one's checksum.
+sum="$(shasum -a 256 "$work/root/Applications/Bird.app/Contents/Helpers/bird" | cut -d' ' -f1)"
+mkdir "$work/scripts"
+sed "s/@BIRD_SHA256@/$sum/" "$here/scripts/postinstall" > "$work/scripts/postinstall"
+chmod 755 "$work/scripts/postinstall"
 pkgbuild --root "$work/root" --component-plist "$work/component.plist" \
   --identifier dev.bird.pkg --version "$version" --install-location / \
-  --scripts "$here/scripts" "$work/bird.pkg" >/dev/null
+  --scripts "$work/scripts" "$work/bird.pkg" >/dev/null
 
 # hostArchitectures: without arm64 there, the installer asks for Rosetta.
 sed -e "s/@VERSION@/$version/g" -e "s/@ARCHS@/${archs// /,}/" \

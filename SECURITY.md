@@ -28,6 +28,8 @@ Only the latest release gets fixes. `bird self-update` installs it.
   `bird install` uses `sudo` once (the installer package on macOS: its
   script, as root), for the DNS resolver entry, the service and trusting the
   CA, and checks what it takes from `~/.bird` before acting on it as root.
+  The package's script runs as root only the `bird` it was built with: a
+  private copy, checked against a checksum in the script itself.
 - **Downloads are verified.** Bird releases and Bird's PHP builds are only
   installed with a signature from a key compiled into Bird, and Composer
   only with a signature from Composer's release key. See the README.
