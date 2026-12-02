@@ -45,9 +45,7 @@ struct BirdBarApp: App {
         MenuBarExtra {
             MenuContent(model: model)
         } label: {
-            // Filled while Bird runs, outlined when it is stopped; a dot when
-            // an update is waiting.
-            Image(nsImage: MenuBarIcon.image(running: model.state?.running == true, dot: model.updateWaiting))
+            MenuBarLabel(model: model)
         }
         .menuBarExtraStyle(.menu)
 
@@ -58,6 +56,26 @@ struct BirdBarApp: App {
         // The pane's title on the left of the toolbar. PaneScaffold gives every
         // pane a button, so the toolbar never shrinks to a plain title bar.
         .windowToolbarStyle(.unified(showsTitle: true))
+    }
+}
+
+/// The menu bar icon: filled while Bird runs, outlined when it is stopped; a
+/// dot when an update is waiting.
+struct MenuBarLabel: View {
+    @ObservedObject var model: BirdModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Image(nsImage: MenuBarIcon.image(running: model.state?.running == true, dot: model.updateWaiting))
+            // A menu bar app shows nothing but its icon when it is opened.
+            // The window opens by itself, once, right after the installer
+            // (which starts the app with --open-window) and when Bird is not
+            // installed, to say so.
+            .onReceive(model.$notInstalled) { missing in
+                guard model.opensWindowUnasked(notInstalled: missing) else { return }
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
     }
 }
 

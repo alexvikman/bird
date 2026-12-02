@@ -8,7 +8,10 @@ struct MainWindow: View {
     @ObservedObject var model: BirdModel
 
     private var selection: Binding<Pane?> {
-        Binding(get: { model.pane }, set: { if let pane = $0 { model.pane = pane } })
+        // No pane is shown, so none is selected, until Bird is installed.
+        Binding(
+            get: { model.notInstalled ? nil : model.pane },
+            set: { if let pane = $0 { model.pane = pane } })
     }
 
     var body: some View {
@@ -21,14 +24,16 @@ struct MainWindow: View {
                 .padding(.vertical, 3)
                 .tag(pane)
             }
+            // Nothing to switch between until Bird is installed and answers.
+            .disabled(model.state == nil)
             .withoutSidebarToggle()
             .navigationSplitViewColumnWidth(min: 160, ideal: 180)
             .safeAreaInset(edge: .bottom) {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(model.state?.running == true ? Color.green : Color.red)
+                        .fill(statusColor)
                         .frame(width: 7, height: 7)
-                    Text(model.state?.running == true ? "Running" : "Stopped")
+                    Text(statusText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -37,7 +42,9 @@ struct MainWindow: View {
             }
         } detail: {
             VStack(spacing: 0) {
-                if let state = model.state {
+                if model.notInstalled {
+                    NotInstalledPane(model: model)
+                } else if let state = model.state {
                     switch model.pane {
                     case .sites: SitesPane(model: model, state: state)
                     case .proxies: ProxiesPane(model: model, state: state)
@@ -47,13 +54,22 @@ struct MainWindow: View {
                     case .about: AboutPane(model: model, state: state)
                     }
                 } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    WaitingPane(model: model)
                 }
                 if let error = model.error {
                     Divider()
                     HStack(alignment: .top) {
-                        ErrorText(error: error)
-                        Spacer()
+                        // Not ErrorText: its fixed height is measured at the
+                        // narrowest width too, where the text wraps word by
+                        // word, and that height became the least the window's
+                        // content could be: taller than the window, which
+                        // pushed the sidebar and the pane out of place.
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                            .lineLimit(6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Button {
                             model.error = nil
                         } label: {
@@ -95,6 +111,16 @@ struct MainWindow: View {
         .onDisappear {
             NSApp.setActivationPolicy(.accessory)
         }
+    }
+
+    private var statusText: String {
+        if model.notInstalled { return "Not installed" }
+        return model.state?.running == true ? "Running" : "Stopped"
+    }
+
+    private var statusColor: Color {
+        if model.notInstalled { return .gray }
+        return model.state?.running == true ? .green : .red
     }
 }
 

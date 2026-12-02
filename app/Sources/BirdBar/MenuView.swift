@@ -13,7 +13,7 @@ struct MenuContent: View {
     var body: some View {
         let state = model.state
 
-        Text(statusLine(state))
+        Text(model.notInstalled ? "Bird is not installed" : statusLine(state))
         if model.error != nil {
             Button("⚠︎ Show Last Error…") { show(model.pane) }
         }
@@ -94,9 +94,11 @@ struct MenuContent: View {
         } else {
             Button("Check for Updates…") { model.checkForUpdatesInteractively() }
                 .keyboardShortcut("u")
+                .disabled(model.notInstalled)
         }
         Button("About Bird…") { show(.about) }
         Button("Open Log") { model.openLog() }
+            .disabled(state == nil)
 
         Divider()
 

@@ -144,14 +144,39 @@ final class BirdModel: ObservableObject {
     static let launchdLabel = "dev.bird.daemon"
     static let plist = "/Library/LaunchDaemons/dev.bird.daemon.plist"
 
+    /// ~/.bird, or $BIRD_HOME as `bird` itself reads it.
+    static let home: URL = {
+        if let custom = ProcessInfo.processInfo.environment["BIRD_HOME"], !custom.isEmpty {
+            return URL(fileURLWithPath: custom)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".bird")
+    }()
+
     /// ~/.bird/bin/bird, or $BIRD_BIN for development.
     let bird: URL = {
         if let custom = ProcessInfo.processInfo.environment["BIRD_BIN"] {
             return URL(fileURLWithPath: custom)
         }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".bird/bin/bird")
+        return home.appendingPathComponent("bin/bird")
     }()
+
+    /// There is no `bird` to talk to: Bird.app is here but Bird's installer
+    /// has not run (or ~/.bird was removed). The window says so.
+    @Published private(set) var notInstalled = false
+
+    private var openedWindowUnasked = false
+
+    /// Whether to open the window without being asked: true once at most,
+    /// when the installer started the app or Bird is not installed, and
+    /// never for the snapshot modes.
+    func opensWindowUnasked(notInstalled: Bool) -> Bool {
+        let args = CommandLine.arguments
+        guard !openedWindowUnasked, !args.contains(where: { $0.hasPrefix("--snapshot") }),
+              notInstalled || args.contains("--open-window")
+        else { return false }
+        openedWindowUnasked = true
+        return true
+    }
 
     private var refreshing = false
 
@@ -201,21 +226,30 @@ final class BirdModel: ObservableObject {
         refreshError = message
     }
 
-    private func refreshOnce() async {
-        guard FileManager.default.isExecutableFile(atPath: bird.path) else {
-            state = nil
-            refreshFailed("Bird is not installed. Run `bird install` in Terminal.")
-            return
-        }
-        let result = await Self.run(bird, ["state"])
-        guard result.status == 0, let data = result.out.data(using: .utf8) else {
-            refreshFailed(result.err.isEmpty ? "`bird state` failed" : result.err)
-            return
-        }
+    private func refreshSucceeded() {
         if let own = refreshError {
             if error == own { error = nil }
             refreshError = nil
         }
+    }
+
+    private func refreshOnce() async {
+        // Not an error to show in the banner: the window says what to do.
+        guard FileManager.default.isExecutableFile(atPath: bird.path) else {
+            state = nil
+            lastStateData = nil
+            notInstalled = true
+            refreshSucceeded()
+            return
+        }
+        notInstalled = false
+        let result = await Self.run(bird, ["state"])
+        guard result.status == 0, let data = result.out.data(using: .utf8) else {
+            let message = result.err.trimmingCharacters(in: .whitespacesAndNewlines)
+            refreshFailed(message.isEmpty ? "`bird state` failed" : message)
+            return
+        }
+        refreshSucceeded()
         // Unchanged: don't publish, which would redraw the menu and icon.
         if data == lastStateData, state != nil { return }
         do {
@@ -237,8 +271,7 @@ final class BirdModel: ObservableObject {
     private var pendingRefresh: Task<Void, Never>?
 
     private func watchBirdHome() {
-        let home = state.map { URL(fileURLWithPath: $0.birdHome) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".bird")
+        let home = state.map { URL(fileURLWithPath: $0.birdHome) } ?? Self.home
         for dir in [home, home.appendingPathComponent("run"), home.appendingPathComponent("php")] {
             let path = dir.path
             guard watchers[path] == nil else { continue }
@@ -535,7 +568,8 @@ final class BirdModel: ObservableObject {
     }
 
     func checkForUpdates() async {
-        guard !checkingForUpdate else { return }
+        // Nothing to ask before Bird is installed.
+        guard !checkingForUpdate, FileManager.default.isExecutableFile(atPath: bird.path) else { return }
         checkingForUpdate = true
         defer { checkingForUpdate = false }
         let result = await Self.run(bird, ["self-update", "--check", "--json"])
@@ -558,8 +592,7 @@ final class BirdModel: ObservableObject {
     func installUpdate() {
         guard !updating else { return }
         let version = update?.latest ?? ""
-        let home = state.map { URL(fileURLWithPath: $0.birdHome) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".bird")
+        let home = state.map { URL(fileURLWithPath: $0.birdHome) } ?? Self.home
         let log = home.appendingPathComponent("log/update.log")
         try? FileManager.default.createDirectory(
             at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
