@@ -1,6 +1,8 @@
 # Publishes a Bird release when a version tag (v0.2.0) is pushed: the bird
 # binary for macOS (arm64, x86_64) and Linux (x86_64, arm64, static musl),
-# Bird.app for macOS, the release notes (RELEASE_NOTES.md), SHA256SUMS signed
+# Bird.app for macOS (with that bird inside), Bird.pkg (the installer for a
+# Mac: Bird.app for both processors, set up by its postinstall script), the
+# release notes (RELEASE_NOTES.md), SHA256SUMS signed
 # with Bird's release key (SHA256SUMS.sig, checked by `bird self-update`), and
 # GitHub build provenance attestations
 # (`gh attestation verify <file> -R alexvikman/bird`).
@@ -85,25 +87,36 @@ jobs:
 
   app:
     name: Bird.app (${{ matrix.arch }})
-    needs: check
+    needs: [check, bird]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: true
       matrix:
         include:
-          - { arch: aarch64, runner: macos-15 }
-          - { arch: x86_64, runner: macos-15-intel }
+          - { arch: aarch64, target: aarch64-apple-darwin, runner: macos-15 }
+          - { arch: x86_64, target: x86_64-apple-darwin, runner: macos-15-intel }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Bird.app carries the bird command, which the installer package sets
+      # up from there: the very binary the job above built for this release.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bird-${{ matrix.target }}
+          path: bird-dist
       - name: Build
         env:
           ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.check.outputs.version }}
         run: |
+          mkdir bird-bin
+          tar -xzf "bird-dist/bird-$VERSION-$TARGET.tar.gz" -C bird-bin bird
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" app/Info.plist
-          app/build.sh
+          BIRD_BINARY="$PWD/bird-bin/bird" app/build.sh
+          app/build/Bird.app/Contents/Helpers/bird --version | grep -qx "bird $VERSION"
+          codesign --verify --deep --strict app/build/Bird.app
           mkdir -p dist
           ditto -c -k --keepParent app/build/Bird.app "dist/Bird-$VERSION-macos-$ARCH.app.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -112,9 +125,42 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  pkg:
+    name: Bird.pkg
+    needs: [check, app]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: app-*
+          path: apps
+          merge-multiple: true
+      # One installer for every Mac: the two apps built above, joined.
+      - name: Build
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          for arch in aarch64 x86_64; do
+            mkdir "$arch"
+            ditto -x -k "apps/Bird-$VERSION-macos-$arch.app.zip" "$arch"
+          done
+          app/pkg/universal.sh aarch64/Bird.app x86_64/Bird.app universal/Bird.app
+          universal/Bird.app/Contents/Helpers/bird --version | grep -qx "bird $VERSION"
+          mkdir -p dist
+          app/pkg/build.sh universal/Bird.app "dist/Bird-$VERSION.pkg"
+          installer -pkginfo -pkg "dist/Bird-$VERSION.pkg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pkg
+          path: dist/
+          if-no-files-found: error
+
   release:
     name: Publish
-    needs: [check, bird, app]
+    needs: [check, bird, app, pkg]
     runs-on: ubuntu-24.04
     # The signing key is a secret of this environment, which requires the
     # owner's approval before the job runs: pushing a tag alone can't sign.

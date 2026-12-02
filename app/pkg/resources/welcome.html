@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 13px -apple-system, sans-serif; margin: 12px 16px; }
+  code { font: 12px ui-monospace, Menlo, monospace; }
+  li { margin-bottom: 6px; }
+  @media (prefers-color-scheme: dark) { body { color: #ddd; } }
+</style>
+</head>
+<body>
+<p>Bird serves your local PHP projects on <code>*.test</code> with HTTPS, and nothing more.</p>
+<p>This installs:</p>
+<ul>
+  <li><b>Bird.app</b> in Applications: the menu bar app.</li>
+  <li><b>bird, PHP and Composer</b> in <code>~/.bird</code>. The latest PHP and Composer are downloaded.</li>
+  <li><b>Domains:</b> <code>/etc/resolver/test</code> points every <code>.test</code> domain at Bird.</li>
+  <li><b>A background service</b> that serves your sites on ports 80 and 443. It runs as you, not as root.</li>
+  <li><b>A certificate authority</b> of your own, limited to <code>.test</code> and trusted on this Mac. macOS asks you to confirm that separately.</li>
+</ul>
+<p><code>bird uninstall</code> removes it all again.</p>
+</body>
+</html>

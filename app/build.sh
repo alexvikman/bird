@@ -3,8 +3,12 @@
 # move it to /Applications yourself if you want to use that build. Update in
 # the app updates that copy; `bird self-update` in a terminal updates the one
 # in /Applications.
-# Needs only the Xcode command line tools. The app is signed ad hoc, which is
-# enough to run it on this Mac.
+# The app carries the bird command (Contents/Helpers/bird), which the
+# installer package (pkg/build.sh) sets up from there: $BIRD_BINARY if set (the
+# release workflow passes the one it built), else a release build of this
+# checkout.
+# Needs the Xcode command line tools and, without $BIRD_BINARY, cargo. The app
+# is signed ad hoc, which is enough to run it on this Mac.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,5 +26,14 @@ cp "$here/Info.plist" "$app/Contents/Info.plist"
 rm -rf "$here/build/Bird.iconset"
 swift "$here/make-icon.swift" "$here/icon-art.webp" "$here/build/Bird.iconset"
 iconutil -c icns -o "$app/Contents/Resources/Bird.icns" "$here/build/Bird.iconset"
+bird="${BIRD_BINARY:-}"
+if [ -z "$bird" ]; then
+  (cd "$here/.." && cargo build --release --locked)
+  bird="$here/../target/release/bird"
+fi
+mkdir -p "$app/Contents/Helpers"
+cp "$bird" "$app/Contents/Helpers/bird"
+# Inside out: the app's signature covers the helper's.
+codesign --force --sign - "$app/Contents/Helpers/bird"
 codesign --force --sign - --options runtime "$app"
 echo "built $app"

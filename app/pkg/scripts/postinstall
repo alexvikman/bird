@@ -1,0 +1,60 @@
+#!/bin/bash
+# The installer package's script: runs as root once Bird.app is in
+# /Applications, and does there what `bird install` does in a terminal, for
+# the person who opened the package. What it prints goes to
+# /var/log/install.log.
+set -euo pipefail
+
+app="/Applications/Bird.app"
+bird="$app/Contents/Helpers/bird"
+
+log() { echo "bird: $*"; }
+
+# Who Bird is for. The installer runs as root; Bird's files, its service and
+# its PHP belong to the person installing it.
+user="${USER:-}"
+if [ -z "$user" ] || [ "$user" = root ]; then user="${SUDO_USER:-}"; fi
+if [ -z "$user" ] || [ "$user" = root ]; then user="$(/usr/bin/stat -f %Su /dev/console)"; fi
+if [ -z "$user" ] || [ "$user" = root ]; then
+  # Installed with nobody logged in: the app is in place and sets Bird up
+  # when someone opens it.
+  log "nobody to set Bird up for; open Bird.app to finish"
+  exit 0
+fi
+uid="$(/usr/bin/id -u "$user")"
+group="$(/usr/bin/id -gn "$user")"
+# The home directory is the ninth field of the passwd entry.
+home="$(/usr/bin/id -P "$user" | /usr/bin/cut -d: -f9)"
+if [ ! -d "$home" ]; then
+  log "$user has no home directory ($home)"
+  exit 1
+fi
+
+# As that person, with nothing of root's environment.
+as_user() {
+  /usr/bin/sudo -u "$user" -H /usr/bin/env -i \
+    HOME="$home" USER="$user" LOGNAME="$user" PATH=/usr/bin:/bin:/usr/sbin:/sbin NO_COLOR=1 "$@"
+}
+
+# If Bird.app is running (the package was opened again), it starts again
+# below as the one just installed.
+/usr/bin/pkill -x -U "$uid" Bird || true
+
+# ~/.bird: the bird command, the certificate authority, PHP and Composer.
+log "setting up $home/.bird for $user"
+as_user "$bird" install --user-only
+
+# DNS, the background service and trusting the certificate authority, with
+# the copy of bird this package just installed, which is still root's own.
+log "setting up DNS, the service and the certificate authority"
+/usr/bin/env BIRD_HOME="$home/.bird" NO_COLOR=1 "$bird" system-install \
+  --user "$user" --group "$group" --home "$home"
+
+# Theirs, like an app dragged to /Applications, so `bird self-update` can
+# replace it later.
+/usr/sbin/chown -R "$user" "$app"
+
+# Show Bird: the menu bar icon and, this once, its window.
+/bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" /usr/bin/open "$app" --args --open-window ||
+  log "could not open Bird.app"
+exit 0

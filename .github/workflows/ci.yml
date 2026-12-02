@@ -72,8 +72,20 @@ jobs:
         with:
           persist-credentials: false
 
+      # The app carries the bird command, so build.sh builds that too; the
+      # installer package is made from the app.
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
       - name: Build Bird.app
-        run: app/build.sh
+        run: |
+          app/build.sh
+          codesign --verify --deep --strict app/build/Bird.app
+          app/build/Bird.app/Contents/Helpers/bird --version
+          app/pkg/build.sh app/build/Bird.app "$RUNNER_TEMP/Bird.pkg"
+          installer -pkginfo -pkg "$RUNNER_TEMP/Bird.pkg"
 
   scripts:
     name: Shell scripts
@@ -85,7 +97,7 @@ jobs:
 
       # shellcheck is preinstalled on the Ubuntu runners.
       - name: shellcheck
-        run: shellcheck php-builds/build.sh app/build.sh
+        run: shellcheck php-builds/build.sh app/build.sh app/pkg/build.sh app/pkg/universal.sh app/pkg/scripts/postinstall
 
       - name: PHP build helpers
         run: |
