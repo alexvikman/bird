@@ -723,7 +723,7 @@ pub fn xdebug_ini_dir(minor: &str) -> PathBuf {
     paths().php_dir(minor).join("xdebug.d")
 }
 
-pub fn xdebug_ini(minor: &str, always: bool) -> String {
+fn xdebug_ini(home: &Path, minor: &str, always: bool) -> String {
     // On every request (`on`), profiling and tracing would write a file per
     // request; with triggers (`auto`) they run only when asked for.
     let (mode, start) = if always {
@@ -739,17 +739,29 @@ pub fn xdebug_ini(minor: &str, always: bool) -> String {
          xdebug.start_with_request = {start}\n\
          xdebug.client_host = 127.0.0.1\n\
          xdebug.client_port = 9003\n\
-         xdebug.output_dir = {out}\n",
-        so = xdebug_so(minor).display(),
-        out = paths().log().join("xdebug").display(),
+         xdebug.output_dir = {out}\n\
+         ; With the time (%u) in it: one PHP-FPM worker (%p) serves many requests,\n\
+         ; and each profile would replace the one before.\n\
+         xdebug.profiler_output_name = cachegrind.out.%u.%p\n",
+        so = home
+            .join("php")
+            .join(minor)
+            .join("modules/xdebug.so")
+            .display(),
+        out = home.join("log/xdebug").display(),
     )
 }
 
 pub fn write_xdebug_ini(minor: &str, always: bool) -> Result<()> {
-    let dir = xdebug_ini_dir(minor);
+    write_xdebug_ini_in(&paths().home, minor, always)
+}
+
+/// `write_xdebug_ini` for a Bird home anywhere (migrations get their own).
+pub fn write_xdebug_ini_in(home: &Path, minor: &str, always: bool) -> Result<()> {
+    let dir = home.join("php").join(minor).join("xdebug.d");
     std::fs::create_dir_all(&dir)?;
-    std::fs::create_dir_all(paths().log().join("xdebug"))?;
-    std::fs::write(dir.join("xdebug.ini"), xdebug_ini(minor, always))?;
+    std::fs::create_dir_all(home.join("log/xdebug"))?;
+    std::fs::write(dir.join("xdebug.ini"), xdebug_ini(home, minor, always))?;
     Ok(())
 }
 

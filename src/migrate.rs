@@ -54,6 +54,11 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "Stop imagick from sleeping 10 ms every time PHP exits",
         run: rewrite_managed_inis,
     },
+    Migration {
+        id: "2026_12_12_000002_xdebug_keeps_every_profile",
+        description: "Give every Xdebug profile a name of its own, so none replaces another",
+        run: rewrite_xdebug_inis,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -147,6 +152,27 @@ fn rewrite_managed_inis(home: &Path) -> Result<()> {
         if dir.join("bin/php").is_file() {
             let minor = entry.file_name().to_string_lossy().to_string();
             crate::php::write_managed_ini_in(&dir, &minor, &cfg, bundle.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes xdebug.ini anew for every installed PHP version with Xdebug.
+fn rewrite_xdebug_inis(home: &Path) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(home.join("php")) else {
+        return Ok(());
+    };
+    let config = home.join("config.toml");
+    let cfg = if config.exists() {
+        Config::load_from(&config)?
+    } else {
+        Config::default()
+    };
+    for entry in entries.flatten() {
+        if entry.path().join("modules/xdebug.so").is_file() {
+            let minor = entry.file_name().to_string_lossy().to_string();
+            let always = cfg.xdebug == crate::config::XdebugMode::On;
+            crate::php::write_xdebug_ini_in(home, &minor, always)?;
         }
     }
     Ok(())
@@ -483,6 +509,26 @@ mod tests {
         assert!(written.contains("imagick.shutdown_sleep_count = 0"));
         assert!(written.contains("opcache.enable = 1"));
         assert!(!ini("tmp").exists());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn xdebug_profiles_get_their_own_names() {
+        let home = temp_home("xdebug-inis");
+        rewrite_xdebug_inis(&home).unwrap();
+
+        std::fs::write(home.join("config.toml"), "xdebug = \"on\"\n").unwrap();
+        std::fs::create_dir_all(home.join("php/8.4/modules")).unwrap();
+        std::fs::write(home.join("php/8.4/modules/xdebug.so"), "").unwrap();
+        // A build without Xdebug gets no settings for it.
+        std::fs::create_dir_all(home.join("php/8.3/bin")).unwrap();
+
+        rewrite_xdebug_inis(&home).unwrap();
+        let ini = std::fs::read_to_string(home.join("php/8.4/xdebug.d/xdebug.ini")).unwrap();
+        assert!(ini.contains("xdebug.profiler_output_name = cachegrind.out.%u.%p"));
+        // What `bird xdebug on` chose stays.
+        assert!(ini.contains("xdebug.start_with_request = yes"));
+        assert!(!home.join("php/8.3/xdebug.d").exists());
         std::fs::remove_dir_all(&home).ok();
     }
 
