@@ -402,13 +402,15 @@ final class BirdModel: ObservableObject {
     }
 
     /// Runs `bird install` in the terminal, where it can ask for a password:
-    /// it sets up DNS, the service and the certificate authority again.
+    /// it sets up DNS, the service and the certificate authority again. Waits
+    /// at the end, as iTerm closes a window whose command is done.
     func repairInTerminal() {
         let quoted = "'" + bird.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let script = """
             #!/bin/sh
             \(quoted) install
-            printf '\\nYou can close this window.\\n'
+            printf '\\nPress Return to close. '
+            read -r _
 
             """
         // Only this user can write to this directory.
