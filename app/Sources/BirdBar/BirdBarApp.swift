@@ -6,8 +6,9 @@ struct BirdBarApp: App {
     @StateObject private var model = BirdModel()
 
     init() {
-        // `Bird --snapshot-window sites window.png`: render a pane of the main
-        // window to an image and exit (for checking layouts without clicking).
+        // `Bird --snapshot-window sites window.png [--dark]`: render a pane of
+        // the main window to an image and exit (for checking layouts without
+        // clicking).
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--snapshot-icon"), i + 1 < args.count {
             // Both icons side by side, on light and dark (to check the dot).
@@ -35,7 +36,7 @@ struct BirdBarApp: App {
             let pane = Pane(rawValue: args[i + 1]) ?? .sites
             let out = URL(fileURLWithPath: args[i + 2])
             Task { @MainActor in
-                await Snapshot.render(to: out, pane: pane)
+                await Snapshot.render(to: out, pane: pane, dark: args.contains("--dark"))
                 exit(0)
             }
         }
@@ -52,10 +53,10 @@ struct BirdBarApp: App {
         Window("Bird", id: "main") {
             MainWindow(model: model)
         }
-        .defaultSize(width: 940, height: 600)
-        // The pane's title on the left of the toolbar. PaneScaffold gives every
-        // pane a button, so the toolbar never shrinks to a plain title bar.
-        .windowToolbarStyle(.unified(showsTitle: true))
+        .defaultSize(width: 1040, height: 680)
+        // No title bar of its own: the sidebar and the panes' headers run to
+        // the top of the window.
+        .windowStyle(.hiddenTitleBar)
     }
 }
 
@@ -213,17 +214,20 @@ enum Snapshot {
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
     }
 
-    static func render(to url: URL, pane: Pane) async {
+    static func render(to url: URL, pane: Pane, dark: Bool) async {
         let model = BirdModel()
         await model.refresh()
         model.pane = pane
         if pane == .php { await model.loadAvailable() }
-        let host = NSHostingView(rootView: MainWindow(model: model).frame(width: 940, height: 560))
-        host.frame.size = NSSize(width: 940, height: 560)
+        await model.runDoctor()
+        let size = NSSize(width: 1040, height: 680)
+        let host = NSHostingView(rootView: MainWindow(model: model).frame(width: size.width, height: size.height))
+        host.frame.size = size
         // AppKit-backed controls (tables, menus, toggles) only draw inside a
         // window; it never appears on screen.
         let window = NSWindow(
-            contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+            contentRect: host.frame, styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         try? await Task.sleep(nanoseconds: 600_000_000)

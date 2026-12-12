@@ -96,7 +96,7 @@ struct MenuContent: View {
                 .keyboardShortcut("u")
                 .disabled(model.notInstalled)
         }
-        Button("About Bird…") { show(.about) }
+        Button("About Bird…") { show(.settings) }
         Button("Open Log") { model.openLog() }
             .disabled(state == nil)
 
@@ -129,17 +129,4 @@ func statusLine(_ state: BirdState?) -> String {
         parts.append("FPM " + pools.joined(separator: ", "))
     }
     return parts.joined(separator: " · ")
-}
-
-/// Global PHP version, opcache and Xdebug for the settings pane.
-struct ErrorText: View {
-    let error: String
-
-    var body: some View {
-        Text(error)
-            .font(.caption)
-            .foregroundStyle(.red)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-    }
 }

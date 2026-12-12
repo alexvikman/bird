@@ -1,45 +1,27 @@
 import AppKit
 import SwiftUI
 
-// The building blocks every pane of the main window is made of. A pane is a
-// `PaneScaffold`: it draws the header, the margins, the window title and the
-// toolbar, so no pane lays these out itself and they cannot drift apart.
+// The building blocks of the main window: the panes and their names, the
+// header every pane starts with, the list and detail layout, and the cards
+// settings are grouped in. Panes are put together from these, so they cannot
+// drift apart.
 
 enum Pane: String, CaseIterable, Identifiable {
-    case sites, proxies, folders, php, settings, about
+    case sites, proxies, php, doctor, settings
     var id: String { rawValue }
+
+    /// At the top of the sidebar: what Bird serves, and with what.
+    static let main: [Pane] = [.sites, .proxies, .php]
+    /// At the bottom of the sidebar: Bird itself.
+    static let pinned: [Pane] = [.doctor, .settings]
 
     var title: String {
         switch self {
         case .sites: "Sites"
         case .proxies: "Proxies"
-        case .folders: "Folders"
         case .php: "PHP"
+        case .doctor: "Doctor"
         case .settings: "Settings"
-        case .about: "About"
-        }
-    }
-
-    /// The name in the pane's header (About shows the app's).
-    var headerTitle: String {
-        self == .about ? "Bird" : title
-    }
-
-    /// What the pane is for, under its header.
-    func summary(tld: String) -> String {
-        switch self {
-        case .sites:
-            "Every project Bird serves, linked or in a parked folder. HTTPS always works; the switch also redirects HTTP to HTTPS."
-        case .proxies:
-            "Serve a .\(tld) domain from another server, such as Vite or Docker, with HTTPS and WebSockets."
-        case .folders:
-            "Every folder inside a parked folder is served as <folder>.\(tld). Nothing in them is changed."
-        case .php:
-            "Install, update and switch between PHP versions, and set the limits PHP runs with."
-        case .settings:
-            "The global PHP version, Opcache and Xdebug, where Bird keeps its files, and a check that everything works."
-        case .about:
-            "Local PHP sites on .\(tld), and nothing more."
         }
     }
 
@@ -48,10 +30,9 @@ enum Pane: String, CaseIterable, Identifiable {
         switch self {
         case .sites: "Reload the list of sites"
         case .proxies: "Reload the list of proxies"
-        case .folders: "Reload the parked folders"
-        case .php: "Reload the installed versions and check for new PHP versions and builds"
-        case .settings: "Reload Bird's status and settings"
-        case .about: "Check for a new version of Bird"
+        case .php: "Check for new PHP versions and builds"
+        case .doctor: "Run every check again"
+        case .settings: "Reload Bird's settings"
         }
     }
 
@@ -59,184 +40,311 @@ enum Pane: String, CaseIterable, Identifiable {
         switch self {
         case .sites: "globe"
         case .proxies: "arrow.left.arrow.right"
-        case .folders: "folder.fill"
         case .php: "chevron.left.forwardslash.chevron.right"
-        case .settings: "gearshape.fill"
-        case .about: "info"
-        }
-    }
-
-    var color: Color {
-        switch self {
-        case .sites: .blue
-        case .proxies: .indigo
-        case .folders: .cyan
-        case .php: Color(red: 0.47, green: 0.48, blue: 0.70)  // PHP's own purple
-        case .settings: .gray
-        case .about: .gray
+        case .doctor: "stethoscope"
+        case .settings: "gearshape"
         }
     }
 }
 
-/// A white symbol on a colored rounded square, like System Settings; About
-/// shows the app icon. 22 points in the sidebar, larger in a pane's header.
-struct PaneIcon: View {
-    let pane: Pane
-    var size: CGFloat = 22
-
-    var body: some View {
-        if pane == .about {
-            // The icon has transparent margins (the macOS icon grid); crop
-            // them so it lines up with the squares.
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .frame(width: size * 27 / 22, height: size * 27 / 22)
-                .frame(width: size, height: size)
-        } else {
-            Image(systemName: pane.icon)
-                .font(.system(size: size / 2, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: size, height: size)
-                .background(
-                    RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                        .fill(pane.color.gradient))
-        }
-    }
+enum Metrics {
+    /// The height of a pane's header; the sidebar's logo starts below the
+    /// window buttons, which sit in the same strip.
+    static let header: CGFloat = 52
+    static let sidebar: CGFloat = 210
+    static let list: CGFloat = 300
+    /// The margin around a pane's content.
+    static let side: CGFloat = 28
+    static let corner: CGFloat = 10
+    /// Cards stop growing here, so a row's title and control stay together.
+    static let content: CGFloat = 680
 }
 
-/// A toolbar button of a pane. Every one has a hover text.
-struct PaneAction: Identifiable {
+extension Color {
+    /// The window behind the content.
+    static let content = Color(nsColor: .textBackgroundColor)
+    /// The sidebar: a shade off the content in light and dark mode.
+    static let sidebar = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(white: 0.085, alpha: 1)
+            : NSColor(white: 0.965, alpha: 1)
+    })
+    static let line = Color(nsColor: .separatorColor)
+}
+
+// MARK: - Header
+
+/// A button in a pane's header. Every one has a hover text.
+struct HeaderAction: Identifiable {
     var id: String { title }
     let title: String
     let icon: String
     let help: String
+    /// The one thing to do in this pane, if there is one.
+    var prominent = false
     var disabled = false
     let run: () -> Void
 }
 
-enum PaneMetrics {
-    static let side: CGFloat = 28
-    static let top: CGFloat = 30
-    static let bottom: CGFloat = 20
-    static let spacing: CGFloat = 20
-    static let corner: CGFloat = 12
-}
-
-/// A pane: header card, then the content, in one of two layouts.
-struct PaneScaffold<Extra: View, Content: View>: View {
-    enum Layout {
-        /// Cards of rows that scroll, header included.
-        case cards
-        /// A table in a card with a title, filling the space below the
-        /// header, so it starts as far below the header as the first card.
-        case table(title: String)
-    }
-
+/// A pane: its header, and the content below it.
+struct Page<Content: View>: View {
     let pane: Pane
-    let tld: String
-    var layout: Layout = .cards
-    /// The pane's own buttons, left of Refresh.
-    var actions: [PaneAction] = []
-    /// What the Refresh button, last in every pane's toolbar, reloads.
+    var actions: [HeaderAction] = []
+    /// What the Refresh button reloads.
     let refresh: () async -> Void
-    /// Lines under the header's text (About's version).
-    @ViewBuilder var headerExtra: Extra
-    @ViewBuilder var content: Content
+    @ViewBuilder let content: Content
 
     var body: some View {
-        Group {
-            switch layout {
-            case .cards:
-                ScrollView {
-                    VStack(alignment: .leading, spacing: PaneMetrics.spacing) {
-                        header
-                        content
-                    }
-                    .padding(.horizontal, PaneMetrics.side)
-                    .padding(.top, PaneMetrics.top)
-                    .padding(.bottom, PaneMetrics.bottom)
-                }
-            case .table(let title):
-                VStack(alignment: .leading, spacing: PaneMetrics.spacing) {
-                    header
-                    Card(title: title) {
-                        content
-                            .tableStyle(.inset(alternatesRowBackgrounds: false))
-                            .scrollContentBackground(.hidden)
-                            .frame(maxHeight: .infinity)
-                            .clipShape(RoundedRectangle(cornerRadius: PaneMetrics.corner, style: .continuous))
-                    }
-                }
-                .padding(.horizontal, PaneMetrics.side)
-                .padding(.top, PaneMetrics.top)
-                .padding(.bottom, PaneMetrics.bottom)
-            }
-        }
-        .navigationTitle(pane.title)
-        // Every pane has at least the Refresh button: with an empty toolbar
-        // macOS shrinks it to a plain title bar, with the title centered and
-        // the pane moved up, so that pane would not look like the others.
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                ForEach(actions) { action in
-                    Button(action: action.run) {
-                        Label(action.title, systemImage: action.icon)
-                    }
-                    .help(action.help)
-                    .disabled(action.disabled)
-                }
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(pane.title).font(.system(size: 15, weight: .semibold))
+                Spacer()
                 Button {
                     Task { await refresh() }
                 } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    Image(systemName: "arrow.clockwise")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .keyboardShortcut("r")
                 .help(pane.refreshHelp)
+                .accessibilityLabel("Refresh")
+                ForEach(actions) { action in
+                    HeaderButton(action: action)
+                }
+            }
+            .padding(.leading, Metrics.side)
+            .padding(.trailing, 16)
+            .frame(height: Metrics.header)
+            .background(WindowDragArea())
+            Divider()
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+private struct HeaderButton: View {
+    let action: HeaderAction
+
+    var body: some View {
+        Group {
+            if action.prominent {
+                button.buttonStyle(.borderedProminent)
+            } else {
+                button.buttonStyle(.bordered)
+            }
+        }
+        .help(action.help)
+        .disabled(action.disabled)
+    }
+
+    private var button: some View {
+        Button(action: action.run) {
+            Label(action.title, systemImage: action.icon).labelStyle(.titleAndIcon)
+        }
+    }
+}
+
+/// Moves the window when dragged, and zooms it when double-clicked (or what
+/// the user chose for that in System Settings), like a title bar.
+struct WindowDragArea: NSViewRepresentable {
+    final class DragView: NSView {
+        override func mouseDown(with event: NSEvent) {
+            guard event.clickCount == 2 else {
+                window?.performDrag(with: event)
+                return
+            }
+            switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+            case "None": break
+            case "Minimize": window?.performMiniaturize(nil)
+            default: window?.performZoom(nil)
             }
         }
     }
 
-    private var header: some View {
-        VStack(spacing: 6) {
-            PaneIcon(pane: pane, size: 64)
-                .padding(.bottom, 4)
-            Text(pane.headerTitle).font(.title2.weight(.semibold))
-            Text(pane.summary(tld: tld))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
-            headerExtra
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ view: DragView, context: Context) {}
+}
+
+// MARK: - List and detail
+
+/// A list on the left, and what is selected in it on the right.
+struct ListDetail<Sidebar: View, Detail: View>: View {
+    @ViewBuilder let list: Sidebar
+    @ViewBuilder let detail: Detail
+
+    var body: some View {
+        HStack(spacing: 0) {
+            list.frame(width: Metrics.list)
+            Divider()
+            detail.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 20)
-        .padding(.horizontal, 10)
-        .background(CardBox())
     }
 }
 
-extension PaneScaffold where Extra == EmptyView {
+extension View {
+    /// The look of the list in a `ListDetail`.
+    func paneList() -> some View {
+        listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .background(Color.content)
+    }
+
+    /// A row of that list.
+    func paneRow() -> some View {
+        padding(.vertical, 5)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .listRowSeparator(.hidden)
+    }
+
+    /// The name of the rows below it. A row of its own, not a `Section`
+    /// header: those stick to the top of the list with a line under them.
+    func paneLabel(first: Bool = false) -> some View {
+        paneRow().padding(.top, first ? 0 : 8).notSelectable()
+    }
+
+    /// A row the arrow keys pass by (macOS 14 and later).
+    @ViewBuilder
+    func notSelectable() -> some View {
+        if #available(macOS 14.0, *) {
+            selectionDisabled()
+        } else {
+            self
+        }
+    }
+}
+
+/// The name of a group of rows in a list.
+struct GroupLabel: View {
+    let title: String
+    var count: Int?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if let count {
+                Text("\(count)").font(.system(size: 11)).foregroundStyle(.tertiary)
+            }
+        }
+    }
+}
+
+/// What is selected in a list: its name, what can be done with it, and cards.
+struct DetailPage<Subtitle: View, Actions: View, Content: View>: View {
+    let title: String
+    var tag: String?
+    @ViewBuilder let subtitle: Subtitle
+    @ViewBuilder let actions: Actions
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            Text(title)
+                                .font(.system(size: 20, weight: .semibold))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                            if let tag { Tag(text: tag) }
+                        }
+                        subtitle
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    if Actions.self != EmptyView.self {
+                        HStack(spacing: 8) { actions }
+                    }
+                }
+                content
+            }
+            .frame(maxWidth: Metrics.content, alignment: .leading)
+            .padding(Metrics.side)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+extension DetailPage where Actions == EmptyView {
     init(
-        pane: Pane, tld: String, layout: Layout = .cards, actions: [PaneAction] = [],
-        refresh: @escaping () async -> Void, @ViewBuilder content: () -> Content
+        title: String, tag: String? = nil,
+        @ViewBuilder subtitle: () -> Subtitle, @ViewBuilder content: () -> Content
     ) {
-        self.init(
-            pane: pane, tld: tld, layout: layout, actions: actions, refresh: refresh,
-            headerExtra: { EmptyView() }, content: content)
+        self.init(title: title, tag: tag, subtitle: subtitle, actions: { EmptyView() }, content: content)
+    }
+}
+
+/// A small label next to a name, e.g. "Global".
+struct Tag: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(RoundedRectangle(cornerRadius: 4).fill(Color.accentColor.opacity(0.14)))
+            .foregroundStyle(Color.accentColor)
+    }
+}
+
+/// The "…" button with the things done less often.
+struct MoreMenu<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Menu {
+            content
+        } label: {
+            Image(systemName: "ellipsis")
+        }
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("More")
+        .accessibilityLabel("More")
+    }
+}
+
+/// A pane with nothing in it: what it is for, and how to start.
+struct EmptyPane<Action: View>: View {
+    let icon: String
+    let title: String
+    let text: String
+    @ViewBuilder let action: Action
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 30, weight: .light))
+                .foregroundStyle(.tertiary)
+                .padding(.bottom, 4)
+            Text(title).font(.title3.weight(.semibold))
+            Text(text)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 400)
+            HStack(spacing: 8) { action }.padding(.top, 8)
+        }
+        .padding(Metrics.side)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
 // MARK: - Cards
 
-/// The grey rounded box behind a group of rows (and the header).
-struct CardBox: View {
-    var body: some View {
-        RoundedRectangle(cornerRadius: PaneMetrics.corner, style: .continuous)
-            .fill(Color.primary.opacity(0.045))
-    }
-}
-
-/// Rows in a box, with an optional title above it and footnote below.
-/// Separate rows with `CardDivider()`; lay a row out with `.cardRow()` or
+/// Rows in an outlined box, with an optional title above it and a footnote
+/// below. Separate rows with `Divider()`; lay a row out with `.cardRow()` or
 /// `SettingRow`.
 struct Card<Content: View>: View {
     var title: String?
@@ -246,45 +354,34 @@ struct Card<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let title {
-                Text(title).font(.headline).padding(.leading, 10)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 2)
             }
             VStack(alignment: .leading, spacing: 0) {
                 content
             }
-            .background(CardBox())
+            .overlay(
+                RoundedRectangle(cornerRadius: Metrics.corner, style: .continuous)
+                    .strokeBorder(Color.line))
             if let footer {
                 Text(footer)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.horizontal, 10)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 2)
             }
         }
-    }
-}
-
-struct CardDivider: View {
-    var body: some View {
-        Divider().padding(.horizontal, 10)
     }
 }
 
 extension View {
     /// The insets of a row in a `Card`.
     func cardRow() -> some View {
-        frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-    }
-
-    /// Hides the button that collapses the sidebar (macOS 14 and later).
-    @ViewBuilder
-    func withoutSidebarToggle() -> some View {
-        if #available(macOS 14.0, *) {
-            toolbar(removing: .sidebarToggle)
-        } else {
-            self
-        }
+        frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
     }
 }
 
@@ -329,4 +426,28 @@ struct ToggleRow: View {
                 .controlSize(.small)
         }
     }
+}
+
+struct ErrorText: View {
+    let error: String
+
+    var body: some View {
+        Text(error)
+            .font(.caption)
+            .foregroundStyle(.red)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: - Words
+
+func abbreviate(_ path: String) -> String {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    return path == home || path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+}
+
+/// "1 site", "8 sites".
+func counted(_ count: Int, _ one: String, _ many: String) -> String {
+    "\(count) \(count == 1 ? one : many)"
 }

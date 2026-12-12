@@ -113,11 +113,11 @@ bird import herd [--install-php]
   check for updates (⌘U, answered in a dialog). When an update is waiting, the
   menu bar icon gets a dot and the menu offers it.
 - **Bird window** (⌘O) to manage everything else: sites (PHP version per
-  site, HTTPS redirect, open in browser/Finder/Terminal, link and unlink),
-  proxies, parked folders, PHP versions (install, update, remove, make
-  global) and settings (including `bird doctor` and updates: check, install
-  with one click, and an option to check at launch and once a day; it never
-  installs on its own).
+  site, HTTPS redirect, open in browser/Finder/Terminal, link, unlink, park a
+  folder), proxies, PHP versions (install, update, remove, make global, and
+  their limits), Doctor (`bird doctor`, and start, stop or restart Bird) and
+  settings (including updates: check, install with one click, and an option to
+  check at launch and once a day; it never installs on its own).
 
 It reads `bird state` and makes every change through the normal `bird`
 commands, so it never edits Bird's files itself.
@@ -131,7 +131,7 @@ app/pkg/build.sh   # builds app/build/Bird-<version>.pkg from it
 ```
 
 Needs the Xcode command line tools (no Xcode) and cargo. The app is signed ad
-hoc, which is enough on your own Mac; "Open menu bar app at login" is in Settings.
+hoc, which is enough on your own Mac; "Open Bird at login" is in Settings.
 
 ## Files
 

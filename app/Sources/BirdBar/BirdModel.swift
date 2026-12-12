@@ -114,9 +114,13 @@ final class BirdModel: ObservableObject {
     @Published private(set) var busy = false
     /// What a slow command is doing, e.g. "Installing PHP 8.2…".
     @Published private(set) var activity: String?
-    @Published private(set) var doctorOutput: String?
+    /// What `bird doctor` last said; nil until it has run.
+    @Published private(set) var doctorChecks: [DoctorCheck]?
     /// Pane the main window shows; the menu sets it before opening the window.
     @Published var pane: Pane = .sites
+    /// What is selected in the panes' lists, kept while another pane shows.
+    @Published var selectedSite: Site.ID?
+    @Published var selectedPhp = PhpUI.all
 
     // Updates (checked, never installed, on launch; installing is a click).
     @Published private(set) var update: UpdateInfo?
@@ -347,12 +351,14 @@ final class BirdModel: ObservableObject {
         })
     }
 
-    func runDoctor() {
-        Task {
-            busy = true
-            let result = await Self.run(bird, ["doctor"])
-            doctorOutput = (result.out + result.err).trimmingCharacters(in: .whitespacesAndNewlines)
-            busy = false
+    func runDoctor() async {
+        guard !notInstalled else { return }
+        let result = await Self.run(bird, ["doctor"])
+        if result.status == 0 {
+            doctorChecks = DoctorCheck.parse(result.out)
+        } else {
+            let message = result.err.trimmingCharacters(in: .whitespacesAndNewlines)
+            error = message.isEmpty ? "`bird doctor` failed" : message
         }
     }
 
