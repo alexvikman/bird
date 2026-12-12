@@ -256,7 +256,8 @@ async fn spawn(version: &str, xdebug: bool) -> Result<Pool> {
         .spawn()
         .with_context(|| format!("could not start php-fpm {name}"))?;
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let spawned = Instant::now();
+    let deadline = spawned + Duration::from_secs(10);
     loop {
         if tokio::net::UnixStream::connect(&socket).await.is_ok() {
             let now = Instant::now();
@@ -279,7 +280,15 @@ async fn spawn(version: &str, xdebug: bool) -> Result<Pool> {
                 tail(&p.fpm_log(&name), 10)
             );
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // php-fpm listens some 20 ms after it starts, and the request that
+        // started it is waiting: looking every millisecond until then costs
+        // next to nothing, while looking every 20 ms cost it up to 20 more.
+        let wait = if spawned.elapsed() < Duration::from_millis(200) {
+            1
+        } else {
+            20
+        };
+        tokio::time::sleep(Duration::from_millis(wait)).await;
     }
 }
 
