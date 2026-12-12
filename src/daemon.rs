@@ -303,13 +303,30 @@ async fn log_janitor() {
 
 /// Keeps the certificate files for laravel-vite-plugin in step with the
 /// sites (see `certs`). Parked folders come and go without a config change,
-/// so this polls; a pass that finds nothing to do only reads a few files.
+/// so this polls; a pass that finds nothing changed only looks at file
+/// metadata (see `certs::Syncer`).
 async fn cert_sync(state: Arc<State>) {
     let mut last_error = None;
     let mut warned_link = false;
+    let mut syncer = crate::certs::Syncer::default();
     loop {
         let cfg = state.config();
-        match tokio::task::spawn_blocking(move || crate::certs::sync(&cfg)).await {
+        // The syncer goes into the blocking task and comes back with the result.
+        let pass = tokio::task::spawn_blocking(move || {
+            let result = syncer.sync(&cfg);
+            (syncer, result)
+        });
+        let result = match pass.await {
+            Ok((back, result)) => {
+                syncer = back;
+                Ok(result)
+            }
+            Err(e) => {
+                syncer = crate::certs::Syncer::default();
+                Err(e)
+            }
+        };
+        match result {
             Ok(Ok(synced)) => {
                 last_error = None;
                 if !synced.written.is_empty() {

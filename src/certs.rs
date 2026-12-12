@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use rcgen::PublicKeyData;
@@ -93,6 +94,112 @@ pub fn sync(cfg: &Config) -> Result<Synced> {
 
 pub fn link_state() -> Link {
     link_state_of(&valet_link(), &paths().valet_dir())
+}
+
+/// Certificates are checked in full at least this often even when nothing
+/// seems to have changed: that renews them in time, and puts right what file
+/// metadata does not show, such as a file edited in place.
+const FULL_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A file or directory changed less than this long ago may change again
+/// without getting a new modification time (some filesystems count in whole
+/// seconds), so nothing is concluded from it yet.
+const SETTLED_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `sync` for the daemon, which runs it every few seconds and nearly always
+/// finds nothing to do. Reading, parsing and verifying every certificate on
+/// each pass was most of the CPU an idle daemon used; a pass that finds
+/// everything as the last full one left it (see `Seen`) stops there.
+#[derive(Default)]
+pub struct Syncer {
+    last_full: Option<(Seen, SystemTime)>,
+}
+
+/// What a sync depends on, as far as a few `stat` calls tell.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    /// Linked sites, proxies, the parked directories and the TLD.
+    cfg: Config,
+    /// The parked directories: a project added to or removed from one
+    /// changes its modification time.
+    parked: Vec<Stamp>,
+    ca: Stamp,
+    config_json: Stamp,
+    /// The Certificates directory: files are moved into place and removed,
+    /// which changes its modification time.
+    certs: Stamp,
+    link: Link,
+}
+
+/// Size and modification time; None if there is no such file or directory.
+type Stamp = Option<(u64, SystemTime)>;
+
+fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+impl Seen {
+    fn of(cfg: &Config, ca_cert: &Path, dir: &Path, link: &Path) -> Self {
+        Self {
+            cfg: cfg.clone(),
+            parked: cfg.paths.iter().map(|dir| stamp(dir)).collect(),
+            ca: stamp(ca_cert),
+            config_json: stamp(&dir.join("config.json")),
+            certs: stamp(&dir.join("Certificates")),
+            link: link_state_of(link, dir),
+        }
+    }
+
+    /// Whether everything was last changed long enough before `now`.
+    fn settled(&self, now: SystemTime) -> bool {
+        let stamps = [self.ca, self.config_json, self.certs];
+        stamps
+            .iter()
+            .chain(&self.parked)
+            .flatten()
+            .all(|(_, modified)| {
+                now.duration_since(*modified)
+                    .is_ok_and(|age| age >= SETTLED_AFTER)
+            })
+    }
+}
+
+impl Syncer {
+    pub fn sync(&mut self, cfg: &Config) -> Result<Synced> {
+        let seen = || Seen::of(cfg, &paths().ca_cert(), &paths().valet_dir(), &valet_link());
+        self.pass(seen, || sync(cfg), SystemTime::now())
+    }
+
+    /// Runs `full` unless `seen` is what the last full pass left behind.
+    fn pass(
+        &mut self,
+        seen: impl Fn() -> Seen,
+        full: impl FnOnce() -> Result<Synced>,
+        now: SystemTime,
+    ) -> Result<Synced> {
+        let current = seen();
+        if let Some((last, at)) = &self.last_full
+            && *last == current
+            && now
+                .duration_since(*at)
+                .is_ok_and(|age| age < FULL_CHECK_EVERY)
+        {
+            return Ok(Synced {
+                link: current.link,
+                ..Synced::default()
+            });
+        }
+        // Until a full pass has gone well (and its files have settled),
+        // every pass is a full one.
+        self.last_full = None;
+        let synced = full()?;
+        let left = seen();
+        if left.settled(now) {
+            self.last_full = Some((left, now));
+        }
+        Ok(synced)
+    }
 }
 
 /// Removes `~/.config/valet` if it is Bird's link (`bird uninstall`).
@@ -394,6 +501,190 @@ mod tests {
             now,
         );
         assert_eq!(synced.written.len(), 4);
+    }
+
+    /// Marks `path` as changed at `at`, as the change just made to it would
+    /// have, had the test waited that long.
+    fn changed(path: &Path, at: SystemTime) {
+        let file = std::fs::File::open(path).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
+    #[test]
+    fn the_daemon_only_checks_in_full_when_something_changed() {
+        let tmp = TempDir::new("syncer");
+        let dir = tmp.0.join("valet");
+        let certs = dir.join("Certificates");
+        let parked = tmp.0.join("parked");
+        let ca_file = tmp.0.join("ca.pem");
+        let link = tmp.0.join("link");
+        let ca = ca();
+        std::fs::write(&ca_file, &ca.0).unwrap();
+        for project in ["a", "b"] {
+            std::fs::create_dir_all(parked.join(project)).unwrap();
+        }
+        let mut cfg = Config::default();
+        cfg.paths.push(parked.clone());
+        let issued = OffsetDateTime::now_utc();
+        let minute = std::time::Duration::from_secs(60);
+        let start = SystemTime::now() + minute;
+        let mut syncer = Syncer::default();
+        // One pass at `at`; says whether it checked in full, and what it did.
+        let mut pass = |cfg: &Config, at: SystemTime| {
+            let mut full = false;
+            let synced = syncer
+                .pass(
+                    || Seen::of(cfg, &ca_file, &dir, &link),
+                    || {
+                        full = true;
+                        sync_dir(
+                            &dir,
+                            &cfg.tld,
+                            &domains(cfg),
+                            &ca.0,
+                            || Ca::from_pem(&ca.0, &ca.1),
+                            issued,
+                        )
+                    },
+                    at,
+                )
+                .unwrap();
+            (full, synced)
+        };
+
+        let (full, synced) = pass(&cfg, start);
+        assert!(full);
+        assert_eq!(synced.written, ["a.test", "b.test"]);
+        // Nothing changed: nothing is read again.
+        let (full, synced) = pass(&cfg, start + minute);
+        assert!(!full);
+        assert_eq!(synced, Synced::default());
+
+        // A project was added to the parked directory, then one removed.
+        std::fs::create_dir(parked.join("c")).unwrap();
+        changed(&parked, start + minute);
+        let (full, synced) = pass(&cfg, start + 2 * minute);
+        assert!(full);
+        assert_eq!(synced.written, ["c.test"]);
+        assert!(!pass(&cfg, start + 2 * minute).0);
+        std::fs::remove_dir(parked.join("b")).unwrap();
+        changed(&parked, start + 2 * minute);
+        let (full, synced) = pass(&cfg, start + 3 * minute);
+        assert!(full);
+        assert_eq!(synced.removed, ["b.test"]);
+        assert!(!pass(&cfg, start + 3 * minute).0);
+
+        // The config changed: a proxy was added.
+        cfg.proxies.insert(
+            "vite".into(),
+            crate::config::ProxyConfig {
+                upstream: "http://127.0.0.1:5173".into(),
+                secure: false,
+            },
+        );
+        let (full, synced) = pass(&cfg, start + 3 * minute);
+        assert!(full);
+        assert_eq!(synced.written, ["vite.test"]);
+        assert!(!pass(&cfg, start + 3 * minute).0);
+
+        // A certificate file was removed.
+        std::fs::remove_file(certs.join("a.test.crt")).unwrap();
+        changed(&certs, start + 3 * minute);
+        let (full, synced) = pass(&cfg, start + 4 * minute);
+        assert!(full);
+        assert_eq!(synced.written, ["a.test"]);
+        assert!(!pass(&cfg, start + 4 * minute).0);
+        // So was config.json.
+        std::fs::remove_file(dir.join("config.json")).unwrap();
+        assert!(pass(&cfg, start + 4 * minute).0);
+        assert!(dir.join("config.json").exists());
+        assert!(!pass(&cfg, start + 4 * minute).0);
+
+        // The CA was replaced (`bird tld`, or a reinstall).
+        changed(&ca_file, start + 4 * minute);
+        assert!(pass(&cfg, start + 5 * minute).0);
+        assert!(!pass(&cfg, start + 5 * minute).0);
+
+        // Now and then a full check anyway: it renews certificates, and
+        // finds a key that was edited in place.
+        let key = certs.join("c.test.key");
+        let modified = std::fs::metadata(&certs).unwrap().modified().unwrap();
+        std::fs::write(&key, std::fs::read(certs.join("a.test.key")).unwrap()).unwrap();
+        changed(&certs, modified);
+        let last_full = start + 5 * minute;
+        let just_before = last_full + FULL_CHECK_EVERY - std::time::Duration::from_secs(1);
+        assert!(!pass(&cfg, just_before).0);
+        let (full, synced) = pass(&cfg, last_full + FULL_CHECK_EVERY);
+        assert!(full);
+        assert_eq!(synced.written, ["c.test"]);
+    }
+
+    #[test]
+    fn a_change_too_recent_to_tell_apart_is_checked_again() {
+        let tmp = TempDir::new("syncer-recent");
+        let dir = tmp.0.join("valet");
+        let ca_file = tmp.0.join("ca.pem");
+        let ca = ca();
+        std::fs::write(&ca_file, &ca.0).unwrap();
+        let mut cfg = Config::default();
+        cfg.site_mut("app").path = Some(tmp.0.clone());
+        let mut syncer = Syncer::default();
+        let mut full_pass = |at: SystemTime| {
+            let mut full = false;
+            syncer
+                .pass(
+                    || Seen::of(&cfg, &ca_file, &dir, &dir),
+                    || {
+                        full = true;
+                        sync_dir(
+                            &dir,
+                            "test",
+                            &domains(&cfg),
+                            &ca.0,
+                            || Ca::from_pem(&ca.0, &ca.1),
+                            OffsetDateTime::now_utc(),
+                        )
+                    },
+                    at,
+                )
+                .unwrap();
+            full
+        };
+        // The files were written this very moment: a second write could
+        // carry the same modification time, so the next pass looks again.
+        let written = std::fs::metadata(&ca_file).unwrap().modified().unwrap();
+        assert!(full_pass(written));
+        assert!(full_pass(written + std::time::Duration::from_secs(1)));
+        let later = written + std::time::Duration::from_secs(60);
+        assert!(full_pass(later));
+        assert!(!full_pass(later));
+    }
+
+    #[test]
+    fn a_failed_pass_is_tried_again() {
+        let tmp = TempDir::new("syncer-fail");
+        let dir = tmp.0.join("valet");
+        let cfg = Config::default();
+        let seen = || Seen::of(&cfg, &tmp.0.join("ca.pem"), &dir, &dir);
+        let mut syncer = Syncer::default();
+        let now = SystemTime::now();
+        assert!(
+            syncer
+                .pass(seen, || anyhow::bail!("disk full"), now)
+                .is_err()
+        );
+        let mut tried = false;
+        syncer
+            .pass(
+                seen,
+                || {
+                    tried = true;
+                    Ok(Synced::default())
+                },
+                now,
+            )
+            .unwrap();
+        assert!(tried);
     }
 
     #[test]
