@@ -90,16 +90,48 @@ fn release_version(tag: &str) -> Option<&str> {
     .then_some(v)
 }
 
+/// How long to wait (`17 minutes`) if GitHub refused a request because of its
+/// limit: 60 an hour without an account, shared by everyone behind the same
+/// address. `None` when the answer is something else.
+fn rate_limited(status: u16, header: impl Fn(&str) -> Option<i64>, now: i64) -> Option<String> {
+    if status != 403 && status != 429 {
+        return None;
+    }
+    let seconds = match header("retry-after") {
+        Some(seconds) => seconds,
+        None if header("x-ratelimit-remaining") == Some(0) => {
+            header("x-ratelimit-reset")?.saturating_sub(now)
+        }
+        None => return None,
+    };
+    // Rounded up, so that trying again then works.
+    let minutes = seconds.max(1).saturating_add(59) / 60;
+    Some(match minutes {
+        1 => "a minute".into(),
+        _ => format!("{minutes} minutes"),
+    })
+}
+
 /// The newest published Bird release. Not GitHub's "latest release": the
 /// repository also has the `php` release with PHP builds.
 fn latest_release() -> Result<Option<Release>> {
     let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
-    let releases: Vec<Release> = php::http()?
+    let failed = "could not check for Bird releases on GitHub";
+    let response = php::http()?
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .send()
-        .and_then(|r| r.error_for_status())
-        .context("could not check for Bird releases on GitHub")?
+        .context(failed)?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let header = |name: &str| response.headers().get(name)?.to_str().ok()?.parse().ok();
+    if let Some(wait) = rate_limited(response.status().as_u16(), header, now) {
+        bail!(
+            "GitHub is not answering more questions from this network right now. Try again in {wait}."
+        );
+    }
+    let releases: Vec<Release> = response
+        .error_for_status()
+        .context(failed)?
         .json()
         .context("unexpected answer from GitHub")?;
     Ok(releases
@@ -360,6 +392,27 @@ mod tests {
         assert!(is_newer("1.0.0", "0.99.99"));
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "0.2.0"));
+    }
+
+    #[test]
+    fn tells_how_long_github_refuses_to_answer() {
+        let wait = |status, headers: &[(&str, i64)]| {
+            let header = |name: &str| headers.iter().find(|h| h.0 == name).map(|h| h.1);
+            rate_limited(status, header, 1000)
+        };
+        let spent = |reset| [("x-ratelimit-remaining", 0), ("x-ratelimit-reset", reset)];
+        assert_eq!(wait(403, &spent(1000 + 961)).as_deref(), Some("17 minutes"));
+        assert_eq!(wait(429, &spent(1000 + 60)).as_deref(), Some("a minute"));
+        // This Mac's clock may be ahead of GitHub's.
+        assert_eq!(wait(403, &spent(900)).as_deref(), Some("a minute"));
+        assert_eq!(
+            wait(403, &[("retry-after", 120)]).as_deref(),
+            Some("2 minutes")
+        );
+        // Refused for another reason, or not at all.
+        assert_eq!(wait(403, &[("x-ratelimit-remaining", 12)]), None);
+        assert_eq!(wait(403, &[]), None);
+        assert_eq!(wait(200, &spent(2000)), None);
     }
 
     #[test]

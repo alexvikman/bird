@@ -635,7 +635,8 @@ final class BirdModel: ObservableObject {
             lastUpdateCheck = Date()
             UserDefaults.standard.set(lastUpdateCheck, forKey: Self.lastCheckKey)
         } else {
-            let message = result.err.trimmingCharacters(in: .whitespacesAndNewlines)
+            var message = result.err.trimmingCharacters(in: .whitespacesAndNewlines)
+            if message.hasPrefix("error: ") { message.removeFirst("error: ".count) }
             updateError = message.isEmpty ? "Could not check for updates" : message
         }
     }
