@@ -15,6 +15,7 @@ mod paths;
 mod php;
 mod proxy;
 mod server;
+mod shell;
 mod shim;
 mod signing;
 mod sites;

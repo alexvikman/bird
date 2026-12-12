@@ -21,6 +21,19 @@ pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// Starts `command` in a session of its own, so without a terminal to take
+/// over or read from.
+pub fn start_in_new_session(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe and touches no memory.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
 /// Sends `signal` to the process `pid`, which need not be our child (std's
 /// `Child::kill` only reaches our own children, and only with SIGKILL).
 pub fn signal(pid: u32, signal: i32) -> std::io::Result<()> {

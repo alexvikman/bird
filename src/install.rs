@@ -12,6 +12,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 
 use crate::config::Config;
 use crate::paths::{paths, user_home};
@@ -190,8 +191,8 @@ fn path_hint() {
         .unwrap_or(false);
     if !on_path {
         println!(
-            "\nAdd Bird's bin directory to the front of your PATH, e.g. in ~/.zshrc:\n\n    export PATH=\"{}:$PATH\"\n",
-            bin.display()
+            "\nFor `bird`, `php` and `composer` in your terminal, put Bird first in PATH:\n\n    {} add-to-path\n",
+            paths().bird_binary().display()
         );
     }
 }
@@ -668,7 +669,92 @@ pub fn stop() -> Result<()> {
 
 // ---------------------------------------------------------------------------
 
-pub fn doctor() -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Outcome {
+    Ok,
+    Warning,
+    Problem,
+}
+
+/// What Bird.app's button next to a problem does.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Fix {
+    /// `bird add-to-path`
+    AddToPath,
+    /// Choose or install a PHP version
+    Php,
+    /// Start the service
+    Start,
+    /// `bird restart --daemon`
+    Restart,
+    /// `bird install`, which asks for a password in the terminal
+    Install,
+}
+
+#[derive(Serialize)]
+struct Check {
+    outcome: Outcome,
+    title: String,
+    /// What to do about it.
+    advice: Option<String>,
+    fix: Option<Fix>,
+}
+
+impl Check {
+    /// `text` is a title, or a title and advice with a dash between them.
+    fn new(outcome: Outcome, text: String, fix: Option<Fix>) -> Check {
+        let (title, advice) = match text.split_once(" — ") {
+            Some((title, advice)) => (title.into(), Some(advice.into())),
+            None => (text, None),
+        };
+        Check {
+            outcome,
+            title,
+            advice,
+            fix,
+        }
+    }
+
+    fn print(&self) {
+        let text = match &self.advice {
+            Some(advice) => format!("{} — {advice}", self.title),
+            None => self.title.clone(),
+        };
+        match self.outcome {
+            Outcome::Ok => ui::ok(text),
+            Outcome::Warning => ui::warn(text),
+            Outcome::Problem => ui::fail(text),
+        }
+    }
+}
+
+/// `bird doctor`. With `json`, PATH is that of a new terminal: the app that
+/// asks was not started from one, so its own says nothing.
+pub fn doctor(json: bool) -> Result<()> {
+    let checks = checks(json)?;
+    if json {
+        println!("{}", serde_json::to_string(&checks)?);
+        return Ok(());
+    }
+    for check in &checks {
+        check.print();
+    }
+    println!();
+    match checks
+        .iter()
+        .filter(|c| c.outcome == Outcome::Problem)
+        .count()
+    {
+        0 => ui::ok("all good"),
+        problems => println!("{problems} problem(s) found"),
+    }
+    std::io::stdout().flush().ok();
+    Ok(())
+}
+
+fn checks(new_terminal: bool) -> Result<Vec<Check>> {
     let mut cfg = Config::load()?;
     // The daemon may listen on other ports than configured (`bird daemon --http-port`).
     let status = control::send(serde_json::json!({"cmd": "status"})).ok();
@@ -677,14 +763,14 @@ pub fn doctor() -> Result<()> {
         cfg.http_port = port("http_port", cfg.http_port);
         cfg.https_port = port("https_port", cfg.https_port);
     }
-    let mut problems = 0;
-    let mut check = |ok: bool, good: String, bad: String| {
-        if ok {
-            ui::ok(good);
+    let mut checks = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut check = |ok: bool, good: String, bad: String, fix: Option<Fix>| {
+        checks.push(if ok {
+            Check::new(Outcome::Ok, good, None)
         } else {
-            problems += 1;
-            ui::fail(bad);
-        }
+            Check::new(Outcome::Problem, bad, fix)
+        });
     };
 
     let installed = php::installed();
@@ -699,57 +785,75 @@ pub fn doctor() -> Result<()> {
                 .join(", ")
         ),
         "no PHP installed — run `bird php:install 8.4`".into(),
+        Some(Fix::Php),
     );
     match &cfg.php {
         Some(v) => check(
             php::is_installed(v),
             format!("global PHP {v}"),
-            format!("global PHP {v} is not installed"),
+            format!("global PHP {v} is not installed — run `bird use {v}`"),
+            Some(Fix::Php),
         ),
         None => check(
             false,
             String::new(),
             "no global PHP version — run `bird use 8.4`".into(),
+            Some(Fix::Php),
         ),
     }
 
-    let which_php = Command::new("sh")
-        .args(["-c", "command -v php"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    let shim = paths().bin().join("php");
-    check(
-        Path::new(&which_php) == shim,
-        format!("`php` on PATH is Bird's ({which_php})"),
-        if which_php.is_empty() {
-            format!(
-                "`php` is not on PATH — add {} to the front of PATH",
-                paths().bin().display()
-            )
-        } else {
-            format!(
-                "`php` on PATH is {which_php}, not Bird's — put {} first in PATH",
-                paths().bin().display()
-            )
-        },
-    );
+    let found = if new_terminal {
+        crate::shell::which_php()
+    } else {
+        Command::new("sh")
+            .args(["-c", "command -v php"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .map_err(Into::into)
+    };
+    match found {
+        Ok(php) => check(
+            Path::new(&php) == paths().bin().join("php"),
+            format!("`php` on PATH is Bird's ({php})"),
+            if php.is_empty() {
+                format!("`php` is not on PATH — {}", crate::shell::advice())
+            } else {
+                format!(
+                    "`php` on PATH is {php}, not Bird's — {}",
+                    crate::shell::advice()
+                )
+            },
+            Some(Fix::AddToPath),
+        ),
+        Err(e) => check(
+            false,
+            String::new(),
+            format!("could not see which `php` your terminal uses — {e:#}"),
+            None,
+        ),
+    }
 
     let daemon = status.is_some();
     check(
         daemon,
         "daemon running".into(),
         "daemon not running — `bird start` or `bird install`".into(),
+        Some(if is_system_installed() {
+            Fix::Start
+        } else {
+            Fix::Install
+        }),
     );
 
     if cfg!(target_os = "linux") {
         let (ok, detail) = linux::dns_configured(&cfg);
-        check(ok, detail.clone(), detail);
+        check(ok, detail.clone(), detail, Some(Fix::Install));
         if linux::unit_logs_as_root() {
             check(
                 false,
                 String::new(),
                 "the systemd service is from an older Bird and lets root open the log file in ~/.bird — run `bird install` to update it".into(),
+                Some(Fix::Install),
             );
         }
     } else {
@@ -766,6 +870,7 @@ pub fn doctor() -> Result<()> {
                     cfg.tld
                 )
             },
+            Some(Fix::Install),
         );
     }
 
@@ -777,6 +882,7 @@ pub fn doctor() -> Result<()> {
                 cfg.tld, cfg.dns_port
             ),
             format!("no DNS answer on 127.0.0.1:{}", cfg.dns_port),
+            Some(Fix::Restart),
         );
         for (name, port) in [("HTTP", cfg.http_port), ("HTTPS", cfg.https_port)] {
             let up =
@@ -786,6 +892,7 @@ pub fn doctor() -> Result<()> {
                 up,
                 format!("{name} listening on {}:{port}", cfg.listen),
                 format!("nothing listening on {}:{port}", cfg.listen),
+                Some(Fix::Restart),
             );
         }
     }
@@ -799,8 +906,12 @@ pub fn doctor() -> Result<()> {
         paths().ca_cert().exists() && trusted,
         "certificate authority trusted".into(),
         "certificate authority not trusted — run `bird install`".into(),
+        Some(Fix::Install),
     );
 
+    // The daemon writes the link and the files when it starts; if it doesn't
+    // run, that is the problem to fix.
+    let rewrite = daemon.then_some(Fix::Restart);
     // laravel-vite-plugin's detectTls/valetTls (see certs.rs).
     let link = crate::certs::valet_link();
     match crate::certs::link_state() {
@@ -820,6 +931,7 @@ pub fn doctor() -> Result<()> {
                     "no certificate files for Vite yet for {} — the daemon writes them",
                     missing.join(", ")
                 ),
+                rewrite,
             );
         }
         crate::certs::Link::Missing => check(
@@ -829,14 +941,15 @@ pub fn doctor() -> Result<()> {
                 "{} is missing, so Vite's detectTls can't find Bird's certificates — start the daemon",
                 link.display()
             ),
+            rewrite,
         ),
-        crate::certs::Link::Other => ui::warn(format!(
+        crate::certs::Link::Other => warnings.push(format!(
             "{} belongs to another tool (Valet?); Vite's detectTls uses its certificates, not Bird's",
             link.display()
         )),
     }
     if cfg!(target_os = "macos") && crate::certs::herd_config_dir().exists() {
-        ui::warn(format!(
+        warnings.push(format!(
             "{} exists, so Vite's detectTls reads Herd's certificates, not Bird's",
             crate::certs::herd_config_dir().display()
         ));
@@ -848,18 +961,17 @@ pub fn doctor() -> Result<()> {
         .output()
         .is_ok_and(|o| o.status.success());
     if herd_running {
-        ui::warn(
-            "Laravel Herd is running; quit it so it doesn't compete for ports 80/443 and /etc/resolver",
+        warnings.push(
+            "Laravel Herd is running — quit it so it doesn't compete for ports 80/443 and /etc/resolver"
+                .into(),
         );
     }
-    println!();
-    if problems == 0 {
-        ui::ok("all good");
-    } else {
-        println!("{problems} problem(s) found");
-    }
-    std::io::stdout().flush().ok();
-    Ok(())
+    checks.extend(
+        warnings
+            .into_iter()
+            .map(|text| Check::new(Outcome::Warning, text, None)),
+    );
+    Ok(checks)
 }
 
 fn dns_works(cfg: &Config) -> bool {

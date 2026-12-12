@@ -40,7 +40,14 @@ enum Command {
         purge: bool,
     },
     /// Check that everything is wired up correctly
-    Doctor,
+    Doctor {
+        /// Print the result as JSON, with PATH as in a new terminal (used by
+        /// the macOS app)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put Bird's php, composer and bird first in PATH, in your shell's startup file
+    AddToPath,
     /// Update Bird (and Bird.app) to the latest release
     SelfUpdate {
         /// Only check whether a newer release exists
@@ -270,7 +277,8 @@ pub fn main() -> Result<()> {
     match cli.command {
         Command::Install { user_only, php } => install::install(user_only, php),
         Command::Uninstall { purge } => install::uninstall(purge),
-        Command::Doctor => install::doctor(),
+        Command::Doctor { json } => install::doctor(json),
+        Command::AddToPath => crate::shell::add_to_path(),
         Command::SelfUpdate {
             check: true,
             json: true,

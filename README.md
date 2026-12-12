@@ -87,6 +87,7 @@ the TLD) works too: Bird writes a `config.json` with the TLD next to them.
 
 ```
 bird install | uninstall [--purge] | doctor | status
+bird add-to-path                               # Bird's php first, in your shell's startup file
 bird start | stop | restart [VERSION] [--daemon]
 bird park [PATH] | forget [PATH] | paths
 bird link [NAME] [--secure] [--isolate 8.3] | unlink [NAME] | sites
@@ -115,9 +116,10 @@ bird import herd [--install-php]
 - **Bird window** (⌘O) to manage everything else: sites (PHP version per
   site, HTTPS redirect, open in browser/Finder/Terminal, link, unlink, park a
   folder), proxies, PHP versions (install, update, remove, make global, and
-  their limits), Doctor (`bird doctor`, and start, stop or restart Bird) and
-  settings (including updates: check, install with one click, and an option to
-  check at launch and once a day; it never installs on its own).
+  their limits), Doctor (`bird doctor` with a button for what Bird can fix, and
+  start, stop or restart Bird) and settings (including updates: check, install
+  with one click, and an option to check at launch and once a day; it never
+  installs on its own).
 
 It reads `bird state` and makes every change through the normal `bird`
 commands, so it never edits Bird's files itself.
