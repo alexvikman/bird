@@ -49,6 +49,11 @@ pub const MIGRATIONS: &[Migration] = &[
         description: "Let PHP trust Bird's CA, so sites can call each other over HTTPS",
         run: php_trusts_bird_ca,
     },
+    Migration {
+        id: "2026_12_12_000001_php_exits_without_sleeping",
+        description: "Stop imagick from sleeping 10 ms every time PHP exits",
+        run: rewrite_managed_inis,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -119,6 +124,30 @@ fn php_trusts_bird_ca(home: &Path) -> Result<()> {
             ));
         }
         crate::php::write_managed_ini_in(&dir, &minor, &cfg, bundle.as_deref())?;
+    }
+    Ok(())
+}
+
+/// Writes 00-bird.ini anew for every installed PHP version, for a setting
+/// Bird added to it: only installing and `bird opcache` or `bird php:limits`
+/// rewrite the file otherwise, and `bird self-update` does neither.
+fn rewrite_managed_inis(home: &Path) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(home.join("php")) else {
+        return Ok(());
+    };
+    let config = home.join("config.toml");
+    let cfg = if config.exists() {
+        Config::load_from(&config)?
+    } else {
+        Config::default()
+    };
+    let bundle = crate::tls::write_ca_bundle_in(&home.join("ca"), &cfg.tld);
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if dir.join("bin/php").is_file() {
+            let minor = entry.file_name().to_string_lossy().to_string();
+            crate::php::write_managed_ini_in(&dir, &minor, &cfg, bundle.as_deref())?;
+        }
     }
     Ok(())
 }
@@ -433,6 +462,28 @@ mod tests {
         );
         std::fs::remove_dir_all(home).ok();
         std::fs::remove_dir_all(empty).ok();
+    }
+
+    #[test]
+    fn rewrites_the_managed_ini_of_every_installed_php() {
+        let home = temp_home("managed-inis");
+        // Nothing installed: nothing to do.
+        rewrite_managed_inis(&home).unwrap();
+
+        let ini = |minor: &str| home.join("php").join(minor).join("conf.d/00-bird.ini");
+        std::fs::create_dir_all(home.join("php/8.4/bin")).unwrap();
+        std::fs::write(home.join("php/8.4/bin/php"), "").unwrap();
+        std::fs::create_dir_all(home.join("php/8.4/conf.d")).unwrap();
+        std::fs::write(ini("8.4"), "opcache.enable = 1\n").unwrap();
+        // A directory that holds no PHP is left alone.
+        std::fs::create_dir_all(home.join("php/tmp")).unwrap();
+
+        rewrite_managed_inis(&home).unwrap();
+        let written = std::fs::read_to_string(ini("8.4")).unwrap();
+        assert!(written.contains("imagick.shutdown_sleep_count = 0"));
+        assert!(written.contains("opcache.enable = 1"));
+        assert!(!ini("tmp").exists());
+        std::fs::remove_dir_all(&home).ok();
     }
 
     fn failing(_: &Path) -> Result<()> {

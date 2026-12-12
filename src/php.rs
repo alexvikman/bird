@@ -565,7 +565,12 @@ pub fn managed_ini(opcache: bool, limits: Limits, ca_bundle: Option<&Path>) -> S
          opcache.validate_timestamps = 1\n\
          opcache.revalidate_freq = 0\n\
          opcache.memory_consumption = 256\n\
-         opcache.max_accelerated_files = 50000\n"
+         opcache.max_accelerated_files = 50000\n\
+         \n\
+         ; imagick sleeps 10 ms every time PHP exits, to let ImageMagick's\n\
+         ; OpenMP threads finish. Bird's builds have none, so that only made\n\
+         ; every php, artisan and composer command 10 ms slower.\n\
+         imagick.shutdown_sleep_count = 0\n"
     );
     if let Some(path) = ca_bundle {
         let path = path.display();
@@ -1141,6 +1146,12 @@ Jek2xLuMGjKUUEIcBnDbxJe3uqtkULsQ4=
         let only_nested = tarball(&[("evil/php", tar::EntryType::Regular, b"x")]);
         assert!(extract_binary(&only_nested, "php", &dest).is_err());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn managed_ini_keeps_imagick_from_sleeping_at_exit() {
+        let ini = managed_ini(true, Limits::default(), None);
+        assert!(ini.contains("\nimagick.shutdown_sleep_count = 0\n"));
     }
 
     #[test]
