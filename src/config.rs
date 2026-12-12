@@ -24,7 +24,11 @@ pub struct Config {
     pub https_port: u16,
     /// Port of Bird's DNS server; `/etc/resolver/<tld>` points here.
     pub dns_port: u16,
-    /// Stop a PHP-FPM pool after this many idle minutes (0 = keep running).
+    /// A PHP-FPM pool that has had no request for this many minutes rests:
+    /// it gives most of its memory back, and its next request is as fast as
+    /// any. After 16 times as long (8 hours by default) it stops, and the
+    /// first request after that waits for PHP to start and compile the code
+    /// again. 0 = pools neither rest nor stop.
     pub php_idle_minutes: u64,
     /// Opcache for PHP-FPM (`bird opcache on|off`). It revalidates files on
     /// every request, so edits are picked up immediately.

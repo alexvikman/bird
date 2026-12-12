@@ -283,7 +283,7 @@ async fn idle_reaper(state: Arc<State>) {
         tokio::time::sleep(Duration::from_secs(60)).await;
         let minutes = state.config().php_idle_minutes;
         if minutes > 0 {
-            state.fpm.reap_idle(Duration::from_secs(minutes * 60)).await;
+            state.fpm.tend_idle(Duration::from_secs(minutes * 60)).await;
         }
     }
 }
