@@ -201,13 +201,15 @@ final class BirdModel: ObservableObject {
     /// when the installer started the app or Bird is not installed, and
     /// never for the snapshot modes.
     func opensWindowUnasked(notInstalled: Bool) -> Bool {
-        let args = CommandLine.arguments
-        guard !openedWindowUnasked, !args.contains(where: { $0.hasPrefix("--snapshot") }),
-              notInstalled || args.contains("--open-window")
+        guard !openedWindowUnasked, !Self.isSnapshot,
+              notInstalled || CommandLine.arguments.contains("--open-window")
         else { return false }
         openedWindowUnasked = true
         return true
     }
+
+    /// Started to render an image and exit (see `Snapshot`).
+    private static let isSnapshot = CommandLine.arguments.contains { $0.hasPrefix("--snapshot") }
 
     private var refreshing = false
 
@@ -216,7 +218,9 @@ final class BirdModel: ObservableObject {
         confirmFinishedUpdate()
         Task {
             await refresh()
-            if checkOnLaunch { await checkForUpdates() }
+            // Not for snapshots: GitHub answers 60 questions an hour, and a
+            // round of images would use them up for the installed Bird too.
+            if checkOnLaunch, !Self.isSnapshot { await checkForUpdates() }
         }
         // A menu bar app runs for weeks: look again once a day (the timer
         // ticks hourly so a sleeping Mac catches up soon after waking).
