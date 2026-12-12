@@ -59,6 +59,28 @@ profiles and traces land in `~/.bird/log/xdebug` (kept for a week, at most
 every request, `off` ignores triggers. Xdebug's settings live in
 `~/.bird/php/<version>/xdebug.d/` and can be overridden in `conf.d/`.
 
+### Profiling
+
+`bird profile https://myapp.test/orders` (or `bird profile /orders` in the
+project) loads a page with Xdebug's profiler and says what took the time: the
+project's own functions with everything they call, and the functions, the
+framework's and PHP's included, where the time was spent, with the line in the
+project that most of it comes from. It works whatever `bird xdebug` is set to,
+except `on`.
+
+- The page is loaded twice, the first time only to warm PHP up, always with
+  GET. Redirects are not followed.
+- For a page behind a login, send your session along:
+  `-H "Cookie: laravel_session=…"`. Or load it in the browser with
+  `?XDEBUG_PROFILE=1` (forms work too) and run `bird profile --last`.
+- `XDEBUG_PROFILE=1 bird debug artisan …` profiles a command; `bird profile
+  --last` shows it.
+- Xdebug slows PHP down, small functions the most. Compare the shares, not the
+  times.
+- `--json` prints the same for scripts and coding agents, with up to three
+  lines of the project per function. The cachegrind file it names opens in
+  KCachegrind, QCachegrind and PhpStorm.
+
 ### Vite over HTTPS
 
 laravel-vite-plugin's `detectTls: 'myapp.test'` (or `valetTls`) works with
@@ -100,6 +122,7 @@ bird opcache [on|off]                          # on by default; files revalidate
 bird xdebug [auto|on|off]                      # auto by default: Xdebug only when triggered
 bird debug artisan migrate                     # php with Xdebug, starts a debug session
 bird coverage vendor/bin/pest --coverage       # php with PCOV
+bird profile [URL|/PATH] [-H HEADER] [--last] [--top N] [--json]   # what takes the time on a page
 bird ini [VERSION] [--edit] | logs [bird|8.4] [-f] | tld [NAME] | open [NAME]
 bird php …  | bird composer …
 bird import herd [--install-php]

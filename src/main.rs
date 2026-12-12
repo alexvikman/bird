@@ -13,6 +13,7 @@ mod logs;
 mod migrate;
 mod paths;
 mod php;
+mod profile;
 mod proxy;
 mod server;
 mod shell;

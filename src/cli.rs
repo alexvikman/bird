@@ -196,6 +196,26 @@ enum Command {
         #[arg(value_parser = ["auto", "on", "off"])]
         mode: Option<String>,
     },
+    /// Profile a page with Xdebug: what in your code takes the time, e.g.
+    /// `bird profile https://myapp.test/orders` or, in the project, `bird profile /orders`
+    Profile {
+        /// URL, or a path on the current directory's site (default: /). It is
+        /// loaded twice, the first time only to warm PHP up
+        target: Option<String>,
+        /// Send a header, e.g. -H "Cookie: …" for a page behind a login
+        #[arg(short = 'H', long = "header", value_name = "HEADER")]
+        headers: Vec<String>,
+        /// Show the newest profile instead, e.g. of a page loaded in the
+        /// browser with ?XDEBUG_PROFILE=1
+        #[arg(long, conflicts_with_all = ["target", "headers"])]
+        last: bool,
+        /// How many functions to list
+        #[arg(long, default_value_t = 15, value_name = "N")]
+        top: usize,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run Composer with the PHP version for the current directory
     #[command(disable_help_flag = true)]
     Composer {
@@ -349,6 +369,19 @@ pub fn main() -> Result<()> {
         Command::Debug { args } => shim::exec_php_xdebug(&shim::current_version()?, args),
         Command::Coverage { args } => shim::exec_php_coverage(&shim::current_version()?, args),
         Command::Xdebug { mode } => xdebug(mode.as_deref()),
+        Command::Profile {
+            target,
+            headers,
+            last,
+            top,
+            json,
+        } => crate::profile::run(crate::profile::Options {
+            target,
+            headers,
+            last,
+            top,
+            json,
+        }),
 
         Command::Tld { tld } => set_tld(tld),
         Command::Logs { which, follow } => logs(which, follow),

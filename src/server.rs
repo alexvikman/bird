@@ -341,7 +341,8 @@ async fn serve_php(
         ));
     };
     let xdebug = match cfg.xdebug {
-        XdebugMode::Off => false,
+        // `bird profile` asks for this one request.
+        XdebugMode::Off => req.headers().contains_key(crate::profile::HEADER),
         XdebugMode::On => true,
         XdebugMode::Auto => wants_xdebug(req.headers(), req.uri()),
     };
