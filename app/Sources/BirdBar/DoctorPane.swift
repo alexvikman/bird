@@ -1,35 +1,26 @@
 import SwiftUI
 
-/// One line of `bird doctor`.
-struct DoctorCheck: Identifiable {
-    enum Result { case ok, warning, problem }
+/// One check of `bird doctor --json`.
+struct DoctorCheck: Decodable {
+    enum Outcome: String, Decodable { case ok, warning, problem }
 
-    let id: Int
-    let result: Result
-    let title: String
-    /// What to do about it, after the dash.
-    let advice: String?
+    /// What Bird can do about it here.
+    enum Fix: String, Decodable {
+        case addToPath = "add-to-path", php, start, restart, install
+    }
 
-    /// The checks in what `bird doctor` prints; its closing summary is not one.
-    static func parse(_ output: String) -> [DoctorCheck] {
-        output.split(separator: "\n").enumerated().compactMap { i, line in
-            let result: Result
-            switch line.prefix(2) {
-            case "✓ ": result = .ok
-            case "! ": result = .warning
-            case "✗ ": result = .problem
-            default: return nil
-            }
-            let text = String(line.dropFirst(2))
-            if text == "all good" { return nil }
-            let parts = text.components(separatedBy: " — ")
-            // `php` at the start is a command: it keeps its small letter.
-            let title = (parts[0].prefix(1).uppercased() + parts[0].dropFirst())
-                .replacingOccurrences(of: "`", with: "")
-            return DoctorCheck(
-                id: i, result: result, title: title,
-                advice: parts.count > 1 ? parts.dropFirst().joined(separator: " — ") : nil)
-        }
+    let outcome: Outcome
+    private let title: String
+    private let advice: String?
+    let fix: Fix?
+
+    /// `php` at the start is a command: it keeps its small letter.
+    var heading: String {
+        (title.prefix(1).uppercased() + title.dropFirst()).replacingOccurrences(of: "`", with: "")
+    }
+
+    var explanation: String? {
+        advice.map { ($0.prefix(1).uppercased() + $0.dropFirst()).replacingOccurrences(of: "`", with: "") }
     }
 }
 
@@ -62,9 +53,10 @@ struct DoctorPane: View {
                     }
                     if let checks = model.doctorChecks {
                         Card(title: "Checks") {
-                            ForEach(sorted(checks)) { check in
-                                if check.id != sorted(checks).first?.id { Divider() }
-                                DoctorRow(check: check)
+                            let sorted = sorted(checks)
+                            ForEach(sorted.indices, id: \.self) { i in
+                                if i > 0 { Divider() }
+                                DoctorRow(model: model, check: sorted[i])
                             }
                         }
                     }
@@ -75,12 +67,23 @@ struct DoctorPane: View {
             }
         }
         .task(id: state.running) { await model.runDoctor() }
+        // Back from the terminal, where a repair may have run.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await model.runDoctor() }
+        }
+        .confirmationDialog(
+            "Put Bird first in PATH?", isPresented: $model.confirmingPath
+        ) {
+            Button("Add to PATH") { model.addToPath() }
+        } message: {
+            Text("This adds a line at the end of your shell's startup file. Terminals already open keep their PATH.")
+        }
     }
 
     @ViewBuilder
     private var summary: some View {
         if let checks = model.doctorChecks {
-            let count = checks.filter { $0.result != .ok }.count
+            let count = checks.filter { $0.outcome != .ok }.count
             HStack(spacing: 12) {
                 Image(systemName: count == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 26))
@@ -104,7 +107,7 @@ struct DoctorPane: View {
 
     /// What needs attention first, otherwise in doctor's own order.
     private func sorted(_ checks: [DoctorCheck]) -> [DoctorCheck] {
-        checks.filter { $0.result != .ok } + checks.filter { $0.result == .ok }
+        checks.filter { $0.outcome != .ok } + checks.filter { $0.outcome == .ok }
     }
 
     private func check() async {
@@ -114,6 +117,7 @@ struct DoctorPane: View {
 }
 
 private struct DoctorRow: View {
+    @ObservedObject var model: BirdModel
     let check: DoctorCheck
 
     var body: some View {
@@ -121,8 +125,8 @@ private struct DoctorRow: View {
             Image(systemName: icon).foregroundStyle(color).frame(width: 16)
                 .accessibilityLabel(label)
             VStack(alignment: .leading, spacing: 2) {
-                Text(check.title).fixedSize(horizontal: false, vertical: true)
-                if let advice = check.advice {
+                Text(check.heading).fixedSize(horizontal: false, vertical: true)
+                if let advice = check.explanation {
                     Text(advice)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -130,12 +134,35 @@ private struct DoctorRow: View {
                 }
             }
             .textSelection(.enabled)
+            if let fix = check.fix {
+                Spacer(minLength: 12)
+                button(fix).disabled(model.busy)
+            }
         }
         .cardRow()
     }
 
+    @ViewBuilder
+    private func button(_ fix: DoctorCheck.Fix) -> some View {
+        switch fix {
+        case .addToPath:
+            Button("Fix…") { model.confirmingPath = true }
+        case .php:
+            Button("Choose PHP") { model.pane = .php }
+        case .start:
+            Button("Start…") { model.startService() }
+        case .restart:
+            Button("Restart Bird") {
+                model.perform(["restart", "--daemon"]) { await model.runDoctor() }
+            }
+        case .install:
+            Button("Repair in \(model.terminal.name)") { model.repairInTerminal() }
+                .help("Runs bird install, which asks for your password")
+        }
+    }
+
     private var icon: String {
-        switch check.result {
+        switch check.outcome {
         case .ok: "checkmark"
         case .warning: "exclamationmark.triangle.fill"
         case .problem: "xmark.circle.fill"
@@ -143,7 +170,7 @@ private struct DoctorRow: View {
     }
 
     private var color: Color {
-        switch check.result {
+        switch check.outcome {
         case .ok: .green
         case .warning: .orange
         case .problem: .red
@@ -151,7 +178,7 @@ private struct DoctorRow: View {
     }
 
     private var label: String {
-        switch check.result {
+        switch check.outcome {
         case .ok: "Works"
         case .warning: "Warning"
         case .problem: "Problem"

@@ -88,7 +88,7 @@ struct Sidebar: View {
     private func attention(_ pane: Pane) -> String? {
         switch pane {
         case .php where !model.updates.isEmpty: "PHP updates are available"
-        case .doctor where model.doctorChecks?.contains { $0.result != .ok } == true: "Something needs attention"
+        case .doctor where model.doctorChecks?.contains { $0.outcome != .ok } == true: "Something needs attention"
         case .settings where model.updateWaiting: "An update to Bird is available"
         default: nil
         }

@@ -140,6 +140,8 @@ final class BirdModel: ObservableObject {
     @Published private(set) var busy = false
     /// What a slow command is doing, e.g. "Installing PHP 8.2…".
     @Published private(set) var activity: String?
+    /// Asking before the shell's startup file is changed.
+    @Published var confirmingPath = false
     /// What `bird doctor` last said; nil until it has run.
     @Published private(set) var doctorChecks: [DoctorCheck]?
     /// Pane the main window shows; the menu sets it before opening the window.
@@ -384,13 +386,41 @@ final class BirdModel: ObservableObject {
 
     func runDoctor() async {
         guard !notInstalled else { return }
-        let result = await Self.run(bird, ["doctor"])
-        if result.status == 0 {
-            doctorChecks = DoctorCheck.parse(result.out)
+        let result = await Self.run(bird, ["doctor", "--json"])
+        if result.status == 0,
+           let checks = try? JSONDecoder().decode([DoctorCheck].self, from: Data(result.out.utf8))
+        {
+            doctorChecks = checks
         } else {
             let message = result.err.trimmingCharacters(in: .whitespacesAndNewlines)
             error = message.isEmpty ? "`bird doctor` failed" : message
         }
+    }
+
+    func addToPath() {
+        perform(["add-to-path"]) { await self.runDoctor() }
+    }
+
+    /// Runs `bird install` in the terminal, where it can ask for a password:
+    /// it sets up DNS, the service and the certificate authority again.
+    func repairInTerminal() {
+        let quoted = "'" + bird.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let script = """
+            #!/bin/sh
+            \(quoted) install
+            printf '\\nYou can close this window.\\n'
+
+            """
+        // Only this user can write to this directory.
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("repair-bird.command")
+        do {
+            try script.write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        } catch {
+            self.error = "Could not start the repair: \(error.localizedDescription)"
+            return
+        }
+        open(file, in: terminal)
     }
 
     // The service is a system launchd job (launchd binds ports 80/443 as
@@ -448,8 +478,12 @@ final class BirdModel: ObservableObject {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
               isDirectory.boolValue else { return }
+        open(URL(fileURLWithPath: path), in: terminal)
+    }
+
+    private func open(_ file: URL, in terminal: TerminalApp) {
         NSWorkspace.shared.open(
-            [URL(fileURLWithPath: path)], withApplicationAt: terminal.url,
+            [file], withApplicationAt: terminal.url,
             configuration: NSWorkspace.OpenConfiguration()
         ) { [weak self] _, failure in
             guard let failure else { return }
