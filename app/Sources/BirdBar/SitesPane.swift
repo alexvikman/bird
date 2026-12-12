@@ -108,7 +108,7 @@ struct SitesPane: View {
                 if let site = site(ids.first) {
                     Button("Open in Browser") { model.open(site.url) }
                     Button("Show in Finder") { model.reveal(site.path) }
-                    Button("Open in Terminal") { model.openInTerminal(site.path) }
+                    Button("Open in \(model.terminal.name)") { model.openInTerminal(site.path) }
                     Button("Copy URL") { model.copy(site.url) }
                     if site.kind == "linked" {
                         Divider()
@@ -304,7 +304,7 @@ private struct SiteDetail: View {
                 .buttonStyle(.borderedProminent)
                 .help("Open \(site.url)")
             Button { model.openInTerminal(site.path) } label: { Label("Terminal", systemImage: "terminal") }
-                .help("Open the folder in Terminal")
+                .help("Open the folder in \(model.terminal.name)")
             Button { model.reveal(site.path) } label: { Label("Finder", systemImage: "folder") }
                 .help("Show the folder in Finder")
             MoreMenu {

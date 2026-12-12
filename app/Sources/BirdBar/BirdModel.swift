@@ -100,6 +100,32 @@ struct UpdateInfo: Decodable {
     let notes: String?
 }
 
+/// A terminal app that opens a window in a folder it is handed. Not all do,
+/// so only those known to are offered.
+struct TerminalApp: Identifiable {
+    /// The app's bundle identifier.
+    let id: String
+    let name: String
+    let url: URL
+
+    static let standard = TerminalApp(
+        id: "com.apple.Terminal", name: "Terminal",
+        url: URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
+
+    /// The ones on this Mac, Terminal first.
+    static var installed: [TerminalApp] {
+        let others = [
+            ("com.googlecode.iterm2", "iTerm"),
+            ("com.mitchellh.ghostty", "Ghostty"),
+            ("dev.warp.Warp-Stable", "Warp"),
+        ]
+        return [standard] + others.compactMap { id, name in
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+                .map { TerminalApp(id: id, name: name, url: $0) }
+        }
+    }
+}
+
 // MARK: - Talking to `bird`
 
 /// All state comes from `bird state`, and every change goes through the
@@ -141,6 +167,7 @@ final class BirdModel: ObservableObject {
 
     private static let checkOnLaunchKey = "checkForUpdatesOnLaunch"
     private static let lastCheckKey = "lastUpdateCheck"
+    private static let terminalKey = "terminalApp"
     private static let skippedKey = "skippedUpdateVersion"
     /// Automatic checks: at launch, then whenever a day has passed.
     private static let checkInterval: TimeInterval = 24 * 60 * 60
@@ -413,14 +440,31 @@ final class BirdModel: ObservableObject {
     }
 
     func openInTerminal(_ path: String) {
-        // Terminal runs a file it is handed; only ever hand it a folder.
+        // A terminal runs a file it is handed; only ever hand it a folder.
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
               isDirectory.boolValue else { return }
-        let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
         NSWorkspace.shared.open(
-            [URL(fileURLWithPath: path)], withApplicationAt: terminal,
-            configuration: NSWorkspace.OpenConfiguration())
+            [URL(fileURLWithPath: path)], withApplicationAt: terminal.url,
+            configuration: NSWorkspace.OpenConfiguration()
+        ) { [weak self] _, failure in
+            guard let failure else { return }
+            let message = failure.localizedDescription
+            Task { @MainActor in self?.error = "Could not open the terminal: \(message)" }
+        }
+    }
+
+    /// The terminal app sites are opened in: the chosen one, or Terminal if
+    /// none is chosen or it has been removed.
+    var terminal: TerminalApp {
+        get {
+            let chosen = UserDefaults.standard.string(forKey: Self.terminalKey)
+            return TerminalApp.installed.first { $0.id == chosen } ?? .standard
+        }
+        set {
+            UserDefaults.standard.set(newValue.id, forKey: Self.terminalKey)
+            objectWillChange.send()
+        }
     }
 
     func openLog() {

@@ -18,6 +18,23 @@ struct SettingsPane: View {
                             caption: "Shows Bird in the menu bar. Your sites are served either way.",
                             isOn: Binding(get: { model.launchAtLogin }, set: { model.launchAtLogin = $0 }))
                         Divider()
+                        SettingRow(title: "Terminal", caption: "Opens a site's folder.") {
+                            Picker("Terminal", selection: Binding(
+                                get: { model.terminal.id },
+                                set: { id in
+                                    if let app = TerminalApp.installed.first(where: { $0.id == id }) {
+                                        model.terminal = app
+                                    }
+                                }
+                            )) {
+                                ForEach(TerminalApp.installed) { app in
+                                    Text(app.name).tag(app.id)
+                                }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+                        Divider()
                         SettingRow(title: "Domains", caption: "Change it with bird tld.") {
                             Text("*.\(state.tld)").foregroundStyle(.secondary)
                         }
