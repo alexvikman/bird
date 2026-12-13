@@ -74,7 +74,7 @@ pub async fn handle_shared(
     site: Arc<str>,
     mut req: Request<Incoming>,
 ) -> Result<Response<ResponseBody>, Infallible> {
-    drop_ambiguous_headers(req.headers_mut());
+    drop_untrusted_headers(req.headers_mut());
     let conn = Conn {
         secure: true,
         shared: true,
@@ -84,15 +84,28 @@ pub async fn handle_shared(
     respond(&state, conn, Some(&site), req).await
 }
 
-/// PHP sees `-` and `_` in a header's name as the same, so `X_Real_Ip` from a
-/// visitor could pass for an `X-Real-Ip` the app trusts. nginx drops these too.
-fn drop_ambiguous_headers(headers: &mut http::HeaderMap) {
-    let ambiguous: Vec<_> = headers
+/// Removes headers with which a visitor could pass for someone else.
+///
+/// An app that trusts its proxy (Laravel's `trustProxies`) takes the visitor's
+/// address and its own host from forwarding headers. Nothing in front of Bird
+/// needs them: the app gets both from the request itself, and `proxy` sets its
+/// own. And PHP sees `-` and `_` in a name as the same, so `X_Real_Ip` would
+/// pass for `X-Real-Ip`; nginx drops those too.
+fn drop_untrusted_headers(headers: &mut http::HeaderMap) {
+    let untrusted: Vec<_> = headers
         .keys()
-        .filter(|name| name.as_str().contains('_'))
+        .filter(|name| {
+            let name = name.as_str();
+            name.contains('_')
+                || name.starts_with("x-forwarded-")
+                || matches!(
+                    name,
+                    "forwarded" | "x-real-ip" | "client-ip" | "x-client-ip" | "true-client-ip"
+                )
+        })
         .cloned()
         .collect();
-    for name in ambiguous {
+    for name in untrusted {
         headers.remove(name);
     }
 }
@@ -764,14 +777,27 @@ mod tests {
     #[test]
     fn headers_that_pass_for_others_are_dropped() {
         let mut headers = http::HeaderMap::new();
-        for name in ["x-real-ip", "x_real_ip", "cf-connecting_ip", "cookie"] {
+        for name in [
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-port",
+            "x-forwarded-prefix",
+            "forwarded",
+            "x-real-ip",
+            "x_real_ip",
+            "client-ip",
+            "cf-connecting_ip",
+            "cf-connecting-ip",
+            "x-requested-with",
+            "cookie",
+        ] {
             headers.append(name, HeaderValue::from_static("1"));
         }
-        headers.append("x_real_ip", HeaderValue::from_static("2"));
-        drop_ambiguous_headers(&mut headers);
+        headers.append("x-forwarded-for", HeaderValue::from_static("2"));
+        drop_untrusted_headers(&mut headers);
         let mut left: Vec<_> = headers.keys().map(|n| n.as_str()).collect();
         left.sort();
-        assert_eq!(left, ["cookie", "x-real-ip"]);
+        assert_eq!(left, ["cf-connecting-ip", "cookie", "x-requested-with"]);
     }
 
     #[test]
