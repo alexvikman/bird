@@ -104,6 +104,8 @@ pub fn install(user_only: bool, php_version: Option<String>) -> Result<()> {
         match php::install(&cfg, &version) {
             Ok(full) => {
                 ui::ok(format!("installed PHP {full}"));
+                // Installing takes a while; don't undo what changed meanwhile.
+                cfg = Config::load()?;
                 cfg.php = Some(version);
                 cfg.save()?;
             }

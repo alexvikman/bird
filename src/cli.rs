@@ -570,7 +570,7 @@ fn link(name: Option<String>, secure: bool, isolate: Option<String>) -> Result<(
     }
     let isolate = isolate.map(|v| php::require_normalized(&v)).transpose()?;
     if let Some(v) = &isolate {
-        ensure_php(&cfg, v)?;
+        ensure_php(&mut cfg, v)?;
     }
     let site = cfg.site_mut(&name);
     site.path = Some(dir.clone());
@@ -873,13 +873,16 @@ fn open(name: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Installs a PHP version if it isn't there yet.
-fn ensure_php(cfg: &Config, version: &str) -> Result<()> {
+/// Installs a PHP version if it isn't there yet. That can take minutes, so
+/// `cfg` is read again after it: the caller saves it, and must not undo what
+/// was changed meanwhile.
+fn ensure_php(cfg: &mut Config, version: &str) -> Result<()> {
     if !php::is_installed(version) {
         println!("PHP {version} is not installed yet; installing…");
         let full = php::install(cfg, version)?;
         shim::refresh()?;
         ui::ok(format!("installed PHP {full}"));
+        *cfg = Config::load()?;
     }
     Ok(())
 }
@@ -887,7 +890,7 @@ fn ensure_php(cfg: &Config, version: &str) -> Result<()> {
 fn use_version(version: &str) -> Result<()> {
     let version = php::require_normalized(version)?;
     let mut cfg = Config::load()?;
-    ensure_php(&cfg, &version)?;
+    ensure_php(&mut cfg, &version)?;
     cfg.php = Some(version.clone());
     cfg.save()?;
     shim::refresh()?;
@@ -899,7 +902,7 @@ fn isolate(version: &str, site: Option<String>) -> Result<()> {
     let version = php::require_normalized(version)?;
     let mut cfg = Config::load()?;
     let name = target_site(&cfg, site)?;
-    ensure_php(&cfg, &version)?;
+    ensure_php(&mut cfg, &version)?;
     cfg.site_mut(&name).php = Some(version.clone());
     cfg.save()?;
     ui::ok(format!("{} uses PHP {version}", cfg.domain(&name)));
@@ -1032,6 +1035,8 @@ fn php_install(versions: &[String]) -> Result<()> {
         let v = php::require_normalized(v)?;
         let full = php::install(&cfg, &v)?;
         ui::ok(format!("installed PHP {full}"));
+        // Installing takes a while; don't undo what changed meanwhile.
+        cfg = Config::load()?;
         if cfg.php.is_none() {
             cfg.php = Some(v.clone());
             cfg.save()?;
@@ -1328,6 +1333,8 @@ fn set_tld(tld: Option<String>) -> Result<()> {
     if install::is_system_installed() {
         println!("Updating /etc/resolver and the trusted CA (needs sudo)…");
         if let Err(e) = install::sudo_system_install() {
+            // It may have changed while sudo waited for the password.
+            cfg = Config::load()?;
             cfg.tld = old_tld.clone();
             cfg.save()?;
             if replaced && let Some((cert, key)) = &old_ca {
