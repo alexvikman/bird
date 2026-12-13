@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::config::{Config, ProxyConfig};
 use crate::paths::paths;
-use crate::sites::{self, SiteKind};
+use crate::sites::{self, SiteKind, Target};
 use crate::ui::{self, bold, dim, green, yellow};
 use crate::{control, herd, install, php, proxy, shim};
 
@@ -114,6 +114,33 @@ enum Command {
     Unproxy { name: String },
     /// Open a site in the browser
     Open { name: Option<String> },
+    /// Put a site on the internet through a Cloudflare tunnel and print its
+    /// public address (needs cloudflared, but no account)
+    #[command(visible_alias = "tunnel")]
+    Share {
+        name: Option<String>,
+        /// Only let in this email address (or *@example.com), with a code
+        /// Cloudflare sends there; can be repeated
+        #[arg(long, value_name = "ADDRESS")]
+        mail: Vec<String>,
+        /// Let anyone in, whatever `bird share:mail` says
+        #[arg(long, conflicts_with = "mail")]
+        public: bool,
+    },
+    /// Show or set the email addresses that shared sites let in from now on:
+    /// `bird share:mail me@example.com`, or `off` for anyone (the default)
+    #[command(name = "share:mail")]
+    ShareMail {
+        #[arg(value_name = "ADDRESS")]
+        addresses: Vec<String>,
+    },
+    /// Take a shared site off the internet
+    Unshare {
+        name: Option<String>,
+        /// Every shared site
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
+    },
 
     /// Set the global PHP version (installs it if needed)
     Use { version: String },
@@ -348,6 +375,9 @@ pub fn main() -> Result<()> {
             Ok(())
         }
         Command::Open { name } => open(name),
+        Command::Share { name, mail, public } => share(name, &mail, public),
+        Command::ShareMail { addresses } => share_mail(&addresses),
+        Command::Unshare { name, all } => unshare(name, all),
 
         Command::Use { version } => use_version(&version),
         Command::Isolate { version, site } => isolate(&version, site),
@@ -424,6 +454,17 @@ fn target_site(cfg: &Config, name: Option<String>) -> Result<String> {
     }
 }
 
+/// Like `target_site`, but `name` can be a proxy too.
+fn target_site_or_proxy(cfg: &Config, name: Option<String>) -> Result<String> {
+    if let Some(name) = &name {
+        let name = sites::slug(name.trim_end_matches(&format!(".{}", cfg.tld)));
+        if cfg.proxies.contains_key(&name) {
+            return Ok(name);
+        }
+    }
+    target_site(cfg, name)
+}
+
 fn status() -> Result<()> {
     let mut cfg = Config::load()?;
     match control::send(json!({"cmd": "status"})) {
@@ -450,6 +491,17 @@ fn status() -> Result<()> {
                     p["version"].as_str().unwrap_or("?"),
                     p["pid"],
                     human_duration(p["idle_secs"].as_u64().unwrap_or(0))
+                );
+            }
+            for t in s["tunnels"].as_array().into_iter().flatten() {
+                println!(
+                    "  shared   {}  {}  {}",
+                    cfg.domain(t["site"].as_str().unwrap_or("?")),
+                    t["url"].as_str().unwrap_or("?"),
+                    dim(&match mail_list(&t["mail"]) {
+                        Some(mail) => format!("only {mail}"),
+                        None => "anyone".into(),
+                    })
                 );
             }
         }
@@ -735,6 +787,7 @@ fn state(available: bool) -> Result<()> {
         "php_upload_mb": cfg.php_upload_mb,
         "php_available": php_available,
         "php_available_error": available_error,
+        "share_mail": cfg.share_mail,
         "paths": cfg.paths,
         "sites": sites,
         "proxies": proxies,
@@ -873,9 +926,131 @@ fn open(name: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Splits at commas and checks the addresses.
+fn mail_rules(values: &[String]) -> Result<Vec<String>> {
+    let mut rules: Vec<String> = values
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    if let Some(bad) = rules.iter().find(|r| !crate::tunnel::is_mail_rule(r)) {
+        bail!("{bad} is not an email address (or `*@example.com` for everyone there)");
+    }
+    if rules.is_empty() {
+        bail!("no email address given");
+    }
+    rules.sort();
+    rules.dedup();
+    Ok(rules)
+}
+
+fn share(name: Option<String>, mail: &[String], public: bool) -> Result<()> {
+    let cfg = Config::load()?;
+    let name = target_site_or_proxy(&cfg, name)?;
+    let domain = cfg.domain(&name);
+    let explicit = !mail.is_empty();
+    let mail = if public {
+        Vec::new()
+    } else if !mail.is_empty() {
+        mail_rules(mail)?
+    } else if !cfg.share_mail.is_empty() {
+        mail_rules(&cfg.share_mail).context("share_mail in config.toml")?
+    } else {
+        Vec::new()
+    };
+    if ui::is_tty() {
+        eprintln!(
+            "{}",
+            dim("Opening a tunnel (usually takes 10 to 20 seconds)…")
+        );
+    }
+    let reply = control::send_and_wait(
+        // Asked for by name: a tunnel that lets others in makes way.
+        json!({"cmd": "share", "site": name, "mail": mail, "replace": public || explicit}),
+        crate::tunnel::REPLY_TIMEOUT,
+    )?;
+    let url = reply["url"]
+        .as_str()
+        .context("the daemon gave no address")?;
+    ui::ok(format!("{domain} → {}", bold(url)));
+    let who = match mail_list(&reply["mail"]) {
+        Some(mail) => format!("only {mail} can use the site, with a code sent by email,"),
+        None => "anyone with the address can use the site,".into(),
+    };
+    println!("  {}", dim(&format!("{who} until `bird unshare {name}`")));
+    if let Some(Target::Site(site)) = sites::find_target(&cfg, &name)
+        && site.docroot().join("hot").is_file()
+    {
+        ui::warn(
+            "Vite's dev server is running, and only this computer can reach it: elsewhere the \
+             pages have no CSS or JavaScript. Stop it and run `npm run build`",
+        );
+    }
+    Ok(())
+}
+
+/// The addresses in a tunnel's `mail`, or `None` if it is open to anyone.
+fn mail_list(mail: &serde_json::Value) -> Option<String> {
+    let mail: Vec<&str> = mail.as_array()?.iter().filter_map(|m| m.as_str()).collect();
+    (!mail.is_empty()).then(|| mail.join(", "))
+}
+
+fn share_mail(addresses: &[String]) -> Result<()> {
+    let mut cfg = Config::load()?;
+    if !addresses.is_empty() {
+        cfg.share_mail = match addresses {
+            [off] if off == "off" => Vec::new(),
+            _ => mail_rules(addresses)?,
+        };
+        cfg.save()?;
+    }
+    if cfg.share_mail.is_empty() {
+        println!("shared sites let in anyone with the address");
+    } else {
+        println!(
+            "shared sites let in only {}, with a code sent by email",
+            cfg.share_mail.join(", ")
+        );
+    }
+    if !addresses.is_empty()
+        && let Ok(status) = control::send(json!({"cmd": "status"}))
+        && status["tunnels"].as_array().is_some_and(|t| !t.is_empty())
+    {
+        ui::warn("sites shared already stay as they are until `bird unshare`");
+    }
+    Ok(())
+}
+
+fn unshare(name: Option<String>, all: bool) -> Result<()> {
+    let cfg = Config::load()?;
+    let request = if all {
+        json!({"cmd": "unshare"})
+    } else {
+        // By name even if the site is gone: it can still be shared.
+        let name = match name {
+            Some(n) => sites::slug(n.trim_end_matches(&format!(".{}", cfg.tld))),
+            None => target_site(&cfg, None)?,
+        };
+        json!({"cmd": "unshare", "site": name})
+    };
+    let reply = control::send_and_wait(request.clone(), crate::tunnel::REPLY_TIMEOUT)?;
+    let stopped = reply["stopped"].as_array().cloned().unwrap_or_default();
+    for site in stopped.iter().filter_map(|s| s.as_str()) {
+        ui::ok(format!("{} is no longer shared", cfg.domain(site)));
+    }
+    if stopped.is_empty() {
+        match request["site"].as_str() {
+            Some(site) => bail!("{} is not shared", cfg.domain(site)),
+            None => println!("No sites are shared."),
+        }
+    }
+    Ok(())
+}
+
 /// Installs a PHP version if it isn't there yet. That can take minutes, so
 /// `cfg` is read again after it: the caller saves it, and must not undo what
-/// was changed meanwhile.
+/// was changed meanwhile (such as who gets into shared sites).
 fn ensure_php(cfg: &mut Config, version: &str) -> Result<()> {
     if !php::is_installed(version) {
         println!("PHP {version} is not installed yet; installing…");

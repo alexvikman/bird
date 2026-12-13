@@ -46,6 +46,10 @@ pub struct Config {
     /// Unset: php.ini decides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub php_memory_mb: Option<i64>,
+    /// Email addresses (or `*@example.com`) that get into shared sites
+    /// (`bird share:mail`). Empty: anyone with the address does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub share_mail: Vec<String>,
     /// Parked directories: every subdirectory is served as `<dir>.<tld>`.
     pub paths: Vec<PathBuf>,
     /// memory_limit for single PHP versions, over `php_memory_mb`.
@@ -128,6 +132,7 @@ impl Default for Config {
             php_memory_mb: None,
             php_memory_mb_by_version: BTreeMap::new(),
             php_upload_mb_by_version: BTreeMap::new(),
+            share_mail: Vec::new(),
             paths: Vec::new(),
             sites: BTreeMap::new(),
             proxies: BTreeMap::new(),

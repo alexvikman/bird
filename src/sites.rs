@@ -171,15 +171,15 @@ pub fn resolve_host(cfg: &Config, host: &str) -> Option<Target> {
     if !is_site_name(name) {
         return None;
     }
-    for candidate in host_candidates(name) {
-        if let Some(proxy) = cfg.proxies.get(candidate) {
-            return Some(Target::Proxy(proxy.clone()));
-        }
-        if let Some(site) = find_site(cfg, candidate) {
-            return Some(Target::Site(site));
-        }
+    host_candidates(name).find_map(|candidate| find_target(cfg, candidate))
+}
+
+/// The proxy or site called `name`.
+pub fn find_target(cfg: &Config, name: &str) -> Option<Target> {
+    match cfg.proxies.get(name) {
+        Some(proxy) => Some(Target::Proxy(proxy.clone())),
+        None => find_site(cfg, name).map(Target::Site),
     }
-    None
 }
 
 /// `a.b.c` → `["a.b.c", "b.c", "c"]`

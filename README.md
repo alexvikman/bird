@@ -81,6 +81,39 @@ except `on`.
   lines of the project per function. The cachegrind file it names opens in
   KCachegrind, QCachegrind and PhpStorm.
 
+### Sharing a site
+
+`bird share` in a project (or `bird share myapp`) puts the site on the
+internet and prints its address, a random `https://….trycloudflare.com`:
+to look at your work from a phone, or while a coding agent works on this
+computer and you are somewhere else. `bird tunnel` is the same command. It
+uses a Cloudflare [quick tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/),
+so it needs `cloudflared` (`brew install cloudflared`) but no account.
+
+- **Anyone with the address can use the site**, and see its error pages with
+  the code and settings they show, unless you say who gets in (below).
+  `bird unshare` takes it off the internet;
+  `bird status` lists what is shared.
+- `bird share --mail me@example.com` lets in only that address: Cloudflare
+  asks visitors for their email and sends a one-time code there. Repeat it for
+  more people, or use `'*@example.com'` for everyone there. `bird share:mail
+  me@example.com` (or Settings in the app) makes it the default for sites you
+  share from then on, `bird share:mail off` takes it away, and `bird share
+  --public` ignores it once. Cloudflare gets the addresses. It needs cloudflared
+  2026.9.2 or later, and a browser: `curl` and API clients can't sign in.
+- Only that site can be reached, not your other ones. The app sees the public
+  address and the visitor's own IP address, so links and redirects work and
+  nobody passes for 127.0.0.1. Xdebug is off for these requests.
+- The address lasts until `bird unshare`, or until Bird or the computer
+  restarts. Sharing again gives a new one.
+- Vite's dev server can't be reached from elsewhere. Stop it and run `npm run
+  build`, or the pages have no CSS or JavaScript.
+- An app tied to its own domain (`SESSION_DOMAIN`, `ASSET_URL`, links made
+  from `APP_URL`, routes for one domain) still points visitors to
+  `myapp.test`. Leave those unset while sharing.
+- Proxies can be shared too, WebSockets included. Quick tunnels are for
+  testing: Cloudflare allows 200 requests at a time and no server-sent events.
+
 ### Vite over HTTPS
 
 laravel-vite-plugin's `detectTls: 'myapp.test'` (or `valetTls`) works with
@@ -115,6 +148,8 @@ bird park [PATH] | forget [PATH] | paths
 bird link [NAME] [--secure] [--isolate 8.3] | unlink [NAME] | sites
 bird secure [NAME] | unsecure [NAME]          # redirect HTTP → HTTPS
 bird proxy NAME http://127.0.0.1:5173 | unproxy NAME
+bird share [NAME] [--mail ADDRESS|--public] | unshare [NAME|--all]   # a public address through a Cloudflare tunnel
+bird share:mail [ADDRESS…|off]                 # who gets into shared sites (default: anyone)
 bird use 8.4 | isolate 8.3 [--site NAME] | unisolate | which-php
 bird php:install 8.3 8.4 | php:list [--available] | php:update | php:remove 8.3
 bird php:limits [--memory MB|-1] [--upload MB] [--php 8.3]   # memory_limit, upload size
@@ -137,8 +172,8 @@ bird import herd [--install-php]
   check for updates (⌘U, answered in a dialog). When an update is waiting, the
   menu bar icon gets a dot and the menu offers it.
 - **Bird window** (⌘O) to manage everything else: sites (PHP version per
-  site, HTTPS redirect, open in browser/Finder/Terminal, link, unlink, park a
-  folder), proxies, PHP versions (install, update, remove, make global, and
+  site, HTTPS redirect, share on the internet, open in browser/Finder/Terminal,
+  link, unlink, park a folder), proxies, PHP versions (install, update, remove, make global, and
   their limits), Doctor (`bird doctor` with a button for what Bird can fix, and
   start, stop or restart Bird) and settings (including updates: check, install
   with one click, and an option to check at launch and once a day; it never

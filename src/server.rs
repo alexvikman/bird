@@ -2,7 +2,7 @@
 //! reverse proxy, depending on the site it is for.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,8 +28,23 @@ pub type ResponseBody = UnsyncBoxBody<Bytes, BoxError>;
 #[derive(Clone, Copy)]
 pub struct Conn {
     pub secure: bool,
+    /// Through a tunnel, from the internet (see `tunnel`).
+    pub shared: bool,
     pub remote: SocketAddr,
     pub local: SocketAddr,
+}
+
+impl Conn {
+    /// What an error page says about `error`, as HTML. It can hold paths and
+    /// log lines of this computer, which are not for visitors from the
+    /// internet.
+    pub fn error_detail(&self, error: &str) -> String {
+        if self.shared {
+            "The details are in Bird's log, on the computer that shares this site.".into()
+        } else {
+            html_escape(error)
+        }
+    }
 }
 
 pub fn full(body: impl Into<Bytes>) -> ResponseBody {
@@ -47,18 +62,69 @@ pub async fn handle(
     conn: Conn,
     req: Request<Incoming>,
 ) -> Result<Response<ResponseBody>, Infallible> {
+    respond(&state, conn, None, req).await
+}
+
+/// A request that came through the tunnel of `site`, and is for that site
+/// whatever host it names. cloudflared passes it on over a local socket, but
+/// the app must see a visitor from the internet, over HTTPS: some let
+/// 127.0.0.1 do more.
+pub async fn handle_shared(
+    state: Arc<State>,
+    site: Arc<str>,
+    mut req: Request<Incoming>,
+) -> Result<Response<ResponseBody>, Infallible> {
+    drop_ambiguous_headers(req.headers_mut());
+    let conn = Conn {
+        secure: true,
+        shared: true,
+        remote: SocketAddr::new(visitor_ip(req.headers()), 0),
+        local: SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+    };
+    respond(&state, conn, Some(&site), req).await
+}
+
+/// PHP sees `-` and `_` in a header's name as the same, so `X_Real_Ip` from a
+/// visitor could pass for an `X-Real-Ip` the app trusts. nginx drops these too.
+fn drop_ambiguous_headers(headers: &mut http::HeaderMap) {
+    let ambiguous: Vec<_> = headers
+        .keys()
+        .filter(|name| name.as_str().contains('_'))
+        .cloned()
+        .collect();
+    for name in ambiguous {
+        headers.remove(name);
+    }
+}
+
+/// The visitor's address. Cloudflare sets this header itself and refuses
+/// requests that bring their own; without it, an address that is nobody's.
+fn visitor_ip(headers: &http::HeaderMap) -> IpAddr {
+    headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+}
+
+async fn respond(
+    state: &Arc<State>,
+    conn: Conn,
+    site: Option<&str>,
+    req: Request<Incoming>,
+) -> Result<Response<ResponseBody>, Infallible> {
     let started = Instant::now();
     let method = req.method().clone();
     let host = request_host(&req).unwrap_or_default();
     let path = req.uri().path().to_string();
-    let response = match route(&state, conn, &host, req).await {
+    let response = match route(state, conn, site, &host, req).await {
         Ok(resp) => resp,
         Err(e) => {
             tracing::error!("{method} {host}{path}: {e:#}");
             error_page(
                 StatusCode::BAD_GATEWAY,
                 "Bad gateway",
-                &html_escape(&format!("{e:#}")),
+                &conn.error_detail(&format!("{e:#}")),
             )
         }
     };
@@ -85,11 +151,16 @@ fn request_host<B>(req: &Request<B>) -> Option<String> {
 async fn route(
     state: &Arc<State>,
     conn: Conn,
+    site: Option<&str>,
     host: &str,
     req: Request<Incoming>,
 ) -> Result<Response<ResponseBody>> {
     let cfg = state.config();
-    let Some(target) = sites::resolve_host(&cfg, host) else {
+    let target = match site {
+        Some(name) => sites::find_target(&cfg, name),
+        None => sites::resolve_host(&cfg, host),
+    };
+    let Some(target) = target else {
         let hint = format!(
             "Bird has no site for <code>{}</code>.<br>Run <code>bird link</code> in the project directory, \
              or <code>bird park</code> in the directory that contains it.",
@@ -341,6 +412,8 @@ async fn serve_php(
         ));
     };
     let xdebug = match cfg.xdebug {
+        // Not for anyone on the internet to ask for.
+        _ if conn.shared => false,
         // `bird profile` asks for this one request.
         XdebugMode::Off => req.headers().contains_key(crate::profile::HEADER),
         XdebugMode::On => true,
@@ -351,10 +424,11 @@ async fn serve_php(
     let socket = match state.fpm.socket_for(&version, xdebug).await {
         Ok(s) => s,
         Err(e) => {
+            tracing::error!("PHP {version} unavailable: {e:#}");
             return Ok(error_page(
                 StatusCode::BAD_GATEWAY,
                 &format!("PHP {version} unavailable"),
-                &html_escape(&format!("{e:#}")),
+                &conn.error_detail(&format!("{e:#}")),
             ));
         }
     };
@@ -675,6 +749,42 @@ mod tests {
             http::HeaderValue::from_bytes("city=Göteborg; XDEBUG_SESSION=1".as_bytes()).unwrap(),
         );
         assert!(wants_xdebug(&utf8, &uri("/")));
+    }
+
+    #[test]
+    fn a_visitor_through_a_tunnel_is_never_local() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(visitor_ip(&headers).to_string(), "0.0.0.0");
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("2001:db8::1"));
+        assert_eq!(visitor_ip(&headers).to_string(), "2001:db8::1");
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("localhost"));
+        assert_eq!(visitor_ip(&headers).to_string(), "0.0.0.0");
+    }
+
+    #[test]
+    fn headers_that_pass_for_others_are_dropped() {
+        let mut headers = http::HeaderMap::new();
+        for name in ["x-real-ip", "x_real_ip", "cf-connecting_ip", "cookie"] {
+            headers.append(name, HeaderValue::from_static("1"));
+        }
+        headers.append("x_real_ip", HeaderValue::from_static("2"));
+        drop_ambiguous_headers(&mut headers);
+        let mut left: Vec<_> = headers.keys().map(|n| n.as_str()).collect();
+        left.sort();
+        assert_eq!(left, ["cookie", "x-real-ip"]);
+    }
+
+    #[test]
+    fn visitors_get_no_error_details() {
+        let mut conn = Conn {
+            secure: true,
+            shared: false,
+            remote: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            local: SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+        };
+        assert_eq!(conn.error_detail("/Users/me/<x>"), "/Users/me/&lt;x&gt;");
+        conn.shared = true;
+        assert!(!conn.error_detail("/Users/me/<x>").contains("/Users"));
     }
 
     #[test]

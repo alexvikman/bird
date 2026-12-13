@@ -109,20 +109,49 @@ pub fn answer(query: &[u8], tld: &str, ip: Ipv4Addr) -> Option<Vec<u8>> {
     Some(reply(0, question, &[], 0))
 }
 
+/// A query for the IPv4 address of `name`, a valid hostname (see `tunnel`).
+pub fn query(name: &str) -> Vec<u8> {
+    build_query(name, TYPE_A)
+}
+
+fn build_query(name: &str, qtype: u16) -> Vec<u8> {
+    let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&CLASS_IN.to_be_bytes());
+    q
+}
+
+/// Whether `reply` answers `query` with at least one record.
+pub fn has_answer(reply: &[u8], query: &[u8]) -> bool {
+    reply.len() >= 12
+        && reply[..2] == query[..2]
+        && reply[2] & 0x80 != 0
+        && reply[3] & 0x0F == 0
+        && reply[6..8] != [0, 0]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{build_query as query, *};
 
-    fn query(name: &str, qtype: u16) -> Vec<u8> {
-        let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-        for label in name.split('.') {
-            q.push(label.len() as u8);
-            q.extend_from_slice(label.as_bytes());
-        }
-        q.push(0);
-        q.extend_from_slice(&qtype.to_be_bytes());
-        q.extend_from_slice(&CLASS_IN.to_be_bytes());
-        q
+    #[test]
+    fn tells_an_answer_from_none() {
+        let q = super::query("app.test");
+        let yes = answer(&q, "test", Ipv4Addr::LOCALHOST).unwrap();
+        assert!(has_answer(&yes, &q));
+        // Refused, no such record, the query itself, and nothing at all.
+        let refused = answer(&q, "dev", Ipv4Addr::LOCALHOST).unwrap();
+        assert!(!has_answer(&refused, &q));
+        let aaaa = query("app.test", 28);
+        let empty = answer(&aaaa, "test", Ipv4Addr::LOCALHOST).unwrap();
+        assert!(!has_answer(&empty, &aaaa));
+        assert!(!has_answer(&q, &q));
+        assert!(!has_answer(&[], &q));
     }
 
     #[test]

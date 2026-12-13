@@ -108,10 +108,11 @@ pub async fn forward(
     let resp = match state.http_client.request(req).await {
         Ok(r) => r,
         Err(e) => {
+            tracing::warn!("{host}: could not reach {upstream}: {e}");
             return Ok(crate::server::error_page(
                 StatusCode::BAD_GATEWAY,
                 "Upstream unavailable",
-                &crate::server::html_escape(&format!("Could not reach {upstream}: {e}")),
+                &conn.error_detail(&format!("Could not reach {upstream}: {e}")),
             ));
         }
     };

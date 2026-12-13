@@ -26,12 +26,14 @@ use crate::config::Config;
 use crate::fpm::FpmManager;
 use crate::paths::paths;
 use crate::server::{self, Conn, ResponseBody};
+use crate::tunnel::Tunnels;
 use crate::{dns, tls};
 
 pub struct State {
     config: RwLock<Arc<Config>>,
     config_checked: Mutex<(Instant, Option<SystemTime>)>,
     pub fpm: FpmManager,
+    pub tunnels: Tunnels,
     pub http_client: Client<HttpConnector, ResponseBody>,
     pub started: Instant,
     /// Ports actually listened on; port changes in the config need a restart.
@@ -54,6 +56,7 @@ impl State {
             config: RwLock::new(Arc::new(config)),
             config_checked: Mutex::new((Instant::now(), config_mtime())),
             fpm: FpmManager::default(),
+            tunnels: Tunnels::default(),
             http_client: Client::builder(TokioExecutor::new()).build_http(),
             started: Instant::now(),
             ports,
@@ -172,6 +175,7 @@ async fn main(http_port: Option<u16>, https_port: Option<u16>) -> Result<()> {
         .await
         .with_context(|| format!("could not bind DNS to 127.0.0.1:{}", cfg.dns_port))?;
     let control = control_listener()?;
+    crate::tunnel::clean_up();
 
     tracing::info!(
         "bird {} ready — http {} · https {} · dns 127.0.0.1:{} · *.{}",
@@ -197,6 +201,9 @@ async fn main(http_port: Option<u16>, https_port: Option<u16>) -> Result<()> {
         _ = state.shutdown.notified() => {}
     }
     tracing::info!("shutting down");
+    // Not longer: one that is still opening would hold up the restart, and is
+    // killed with the runtime.
+    let _ = tokio::time::timeout(Duration::from_secs(4), state.tunnels.close(None)).await;
     state.fpm.stop(None).await;
     let _ = std::fs::remove_file(paths().control_socket());
     Ok(())
@@ -240,6 +247,7 @@ async fn accept_loop(listener: TcpListener, state: Arc<State>, tls: Option<TlsAc
         tokio::spawn(async move {
             let conn = Conn {
                 secure: tls.is_some(),
+                shared: false,
                 remote,
                 local,
             };
@@ -420,6 +428,7 @@ async fn control_command(state: &Arc<State>, req: &serde_json::Value) -> serde_j
                 "https_port": cfg.https_port,
                 "service": state.service.load(std::sync::atomic::Ordering::Relaxed),
                 "fpm": state.fpm.status().await,
+                "tunnels": state.tunnels.status(),
             })
         }
         Some("reload") => {
@@ -430,6 +439,26 @@ async fn control_command(state: &Arc<State>, req: &serde_json::Value) -> serde_j
             state.reload();
             let stopped = state.fpm.stop(version).await;
             json!({"ok": true, "stopped": stopped})
+        }
+        Some("share") => {
+            let Some(site) = req.get("site").and_then(|s| s.as_str()) else {
+                return json!({"ok": false, "error": "no site given"});
+            };
+            // Refused rather than ignored: ignoring it would open the site to all.
+            let mail = match req.get("mail").map(|m| serde_json::from_value(m.clone())) {
+                Some(Ok(mail)) => mail,
+                _ => return json!({"ok": false, "error": "share needs a list `mail`"}),
+            };
+            let replace = req["replace"].as_bool().unwrap_or(false);
+            match state.tunnels.open(state, site, mail, replace).await {
+                Ok(t) => json!({"ok": true, "url": t.url, "mail": t.mail}),
+                Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+            }
+        }
+        // Without a site: all of them.
+        Some("unshare") => {
+            let site = req.get("site").and_then(|s| s.as_str());
+            json!({"ok": true, "stopped": state.tunnels.close(site).await})
         }
         Some("shutdown") => {
             state.shutdown.notify_one();

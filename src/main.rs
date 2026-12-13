@@ -22,6 +22,7 @@ mod signing;
 mod sites;
 mod sys;
 mod tls;
+mod tunnel;
 mod ui;
 mod update;
 
