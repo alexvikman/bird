@@ -1,10 +1,16 @@
 import AppKit
 import SwiftUI
 
+final class SettingsUI: ObservableObject {
+    @Published var mail = ""
+}
+
 /// Bird itself: how it starts, updates, where its files are, and about it.
 struct SettingsPane: View {
     @ObservedObject var model: BirdModel
     let state: BirdState
+
+    @StateObject private var ui = SettingsUI()
 
     static let repository = "https://github.com/alexvikman/bird"
 
@@ -44,6 +50,24 @@ struct SettingsPane: View {
                                 .buttonStyle(.link)
                         }
                     }
+                    Card(title: "Sharing", footer: sharedOtherwise) {
+                        SettingRow(
+                            title: "Only let in",
+                            caption: "Email addresses that may use sites you share. They get a code by email. Empty lets in anyone with the address."
+                        ) {
+                            // Saved with Return, so a half-typed address never is.
+                            TextField("Only let in", text: $ui.mail, prompt: Text("Anyone"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 220)
+                                .onSubmit(saveMail)
+                            if ui.mail != savedMail {
+                                Button("Save", action: saveMail)
+                            }
+                        }
+                        .onAppear { ui.mail = savedMail }
+                        .onChange(of: savedMail) { ui.mail = $0 }
+                    }
                     Card(title: "Updates") {
                         UpdatesSection(model: model)
                     }
@@ -66,6 +90,24 @@ struct SettingsPane: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+
+    private var savedMail: String { state.shareMail.joined(separator: ", ") }
+
+    /// Says so when open tunnels let in others than the setting: they keep
+    /// what they were opened with.
+    private var sharedOtherwise: String? {
+        let sites = (state.daemon?.tunnels ?? [])
+            .filter { Set($0.mail) != Set(state.shareMail) }
+            .map { "\($0.site).\(state.tld) (\($0.mail.isEmpty ? "anyone" : $0.mail.joined(separator: ", ")))" }
+        guard !sites.isEmpty else { return nil }
+        return "Already shared, and still open to: \(sites.joined(separator: "; ")). Turn sharing off and on there to use this setting."
+    }
+
+    private func saveMail() {
+        let mail = ui.mail.trimmingCharacters(in: .whitespaces)
+        // "--": what is typed is an address, never an option.
+        model.perform("share:mail", "--", mail.isEmpty ? "off" : mail)
     }
 
     /// "0.4.6"; the app's own version too if it differs from bird's.

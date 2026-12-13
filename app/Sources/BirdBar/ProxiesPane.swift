@@ -104,6 +104,8 @@ struct ProxiesPane: View {
                     isOn: Binding(
                         get: { proxy.secure },
                         set: { model.perform($0 ? "secure" : "unsecure", proxy.name) }))
+                Divider()
+                ShareRows(model: model, state: state, name: proxy.name)
             }
         }
     }

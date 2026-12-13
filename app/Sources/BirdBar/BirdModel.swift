@@ -24,10 +24,17 @@ struct BirdState: Decodable {
     let phpAvailableError: String?
     let sites: [Site]
     let proxies: [Proxy]
+    /// Who gets into shared sites (`bird share:mail`); empty is anyone.
+    let shareMail: [String]
     /// Parked folders.
     let paths: [String]
 
     var running: Bool { daemon != nil }
+
+    /// The tunnel of a site or proxy that is shared (`bird share`).
+    func tunnel(_ name: String) -> Tunnel? {
+        daemon?.tunnels?.first { $0.site == name }
+    }
 }
 
 struct AvailablePhp: Decodable, Identifiable {
@@ -41,6 +48,14 @@ struct Daemon: Decodable {
     let pid: Int?
     let uptimeSecs: Int?
     let fpm: [Pool]?
+    let tunnels: [Tunnel]?
+}
+
+struct Tunnel: Decodable {
+    let site: String
+    let url: String
+    /// Who gets in; empty is anyone.
+    let mail: [String]
 }
 
 struct Pool: Decodable, Identifiable {
@@ -140,6 +155,8 @@ final class BirdModel: ObservableObject {
     @Published private(set) var busy = false
     /// What a slow command is doing, e.g. "Installing PHP 8.2…".
     @Published private(set) var activity: String?
+    /// Sites whose tunnel is opening, which takes some seconds.
+    @Published private(set) var opening: Set<String> = []
     /// Asking before the shell's startup file is changed.
     @Published var confirmingPath = false
     /// What `bird doctor` last said; nil until it has run.
@@ -366,6 +383,11 @@ final class BirdModel: ObservableObject {
             self.activity = nil
             busy = false
         }
+    }
+
+    func share(_ name: String) {
+        guard opening.insert(name).inserted else { return }
+        perform(["share", name]) { self.opening.remove(name) }
     }
 
     /// Loads the downloadable PHP versions and pending updates.

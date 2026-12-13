@@ -92,7 +92,7 @@ struct SitesPane: View {
                 ForEach(groups) { group in
                     header(group).paneLabel(first: group.id == groups.first?.id)
                     ForEach(group.sites) { site in
-                        SiteRow(site: site).paneRow().tag(site.id)
+                        SiteRow(site: site, shared: state.tunnel(site.name) != nil).paneRow().tag(site.id)
                     }
                     if group.sites.isEmpty {
                         Text("No projects in this folder")
@@ -244,6 +244,7 @@ struct FilterField: View {
 
 private struct SiteRow: View {
     let site: Site
+    let shared: Bool
 
     var body: some View {
         HStack(spacing: 8) {
@@ -259,6 +260,12 @@ private struct SiteRow: View {
                     .truncationMode(.middle)
             }
             Spacer(minLength: 4)
+            if shared {
+                Image(systemName: "globe")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.accentColor)
+                    .help("On the internet through a tunnel")
+            }
             if site.secure {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 10))
@@ -282,6 +289,57 @@ private struct SiteRow: View {
         case "php-version-file": return "From the project's .php-version file"
         default: return "The global PHP version"
         }
+    }
+}
+
+// MARK: - Sharing
+
+/// Card rows that put a site or proxy on the internet (`bird share`), and
+/// show its address while it is there.
+struct ShareRows: View {
+    @ObservedObject var model: BirdModel
+    let state: BirdState
+    let name: String
+
+    var body: some View {
+        let tunnel = state.tunnel(name)
+        let opening = model.opening.contains(name)
+
+        SettingRow(
+            title: "Share on the internet",
+            caption: caption(tunnel)
+        ) {
+            if opening { ProgressView().controlSize(.small) }
+            Toggle("Share on the internet", isOn: Binding(
+                get: { tunnel != nil || opening },
+                set: { if $0 { model.share(name) } else { model.perform("unshare", name) } }))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(opening || !state.running)
+        }
+        if let url = tunnel?.url {
+            HStack(spacing: 8) {
+                Text(url)
+                    .font(.callout)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                Spacer(minLength: 8)
+                Button("Copy") { model.copy(url) }
+                Button("Open") { model.open(url) }
+            }
+            .controlSize(.small)
+            .cardRow()
+            .padding(.top, -8)
+        }
+    }
+
+    private func caption(_ tunnel: Tunnel?) -> String {
+        guard let tunnel else { return "At a random address, through a Cloudflare tunnel." }
+        return tunnel.mail.isEmpty
+            ? "Anyone with the address can use the site."
+            : "Only \(tunnel.mail.joined(separator: ", ")) can use the site."
     }
 }
 
@@ -339,6 +397,8 @@ private struct SiteDetail: View {
                     isOn: Binding(
                         get: { site.secure },
                         set: { model.perform($0 ? "secure" : "unsecure", site.name) }))
+                Divider()
+                ShareRows(model: model, state: state, name: site.name)
                 Divider()
                 SettingRow(title: "Source", caption: sourceCaption) {
                     Text(site.kind == "linked" ? "Linked" : "Parked").foregroundStyle(.secondary)
