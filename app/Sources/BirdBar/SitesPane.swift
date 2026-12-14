@@ -318,7 +318,19 @@ struct ShareRows: View {
                 .controlSize(.small)
                 .disabled(opening || !state.running)
         }
-        if let url = tunnel?.url {
+        if tunnel?.ready == false {
+            // Opened too early, the address stays unknown to this computer
+            // for a while; so it isn't shown before it works.
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Waiting for Cloudflare… This can take some minutes.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+            }
+            .cardRow()
+            .padding(.top, -8)
+        } else if let url = tunnel?.url {
             HStack(spacing: 8) {
                 Text(url)
                     .font(.callout)
@@ -328,7 +340,6 @@ struct ShareRows: View {
                 Spacer(minLength: 8)
                 Button("Copy") { model.copy(url) }
                 Button("Open") { model.open(url) }
-                    .disabled(tunnel?.ready == false)
             }
             .controlSize(.small)
             .cardRow()
@@ -342,7 +353,7 @@ struct ShareRows: View {
             ? "Anyone with the address can use the site."
             : "Only \(tunnel.mail.joined(separator: ", ")) can use the site."
         guard tunnel.ready == false else { return who }
-        return who + " It does not work yet: Cloudflare can take some minutes, and this text changes when it does."
+        return who + " The address shows here when it works."
     }
 }
 

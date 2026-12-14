@@ -56,7 +56,7 @@ struct Tunnel: Decodable {
     let url: String
     /// Who gets in; empty is anyone.
     let mail: [String]
-    /// False until the address is in DNS; nobody can open it before that.
+    /// False until the address works, which Cloudflare can take minutes for.
     let ready: Bool?
 }
 
@@ -389,7 +389,7 @@ final class BirdModel: ObservableObject {
 
     func share(_ name: String) {
         guard opening.insert(name).inserted else { return }
-        perform(["share", name]) { self.opening.remove(name) }
+        perform(["share", "--no-wait", name]) { self.opening.remove(name) }
     }
 
     /// Loads the downloadable PHP versions and pending updates.
