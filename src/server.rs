@@ -74,6 +74,15 @@ pub async fn handle_shared(
     site: Arc<str>,
     mut req: Request<Incoming>,
 ) -> Result<Response<ResponseBody>, Infallible> {
+    if req.uri().path() == crate::tunnel::PROBE_PATH {
+        let mut reply = Response::new(empty());
+        *reply.status_mut() = StatusCode::NO_CONTENT;
+        reply.headers_mut().insert(
+            crate::tunnel::PROBE_HEADER,
+            HeaderValue::from_static("reached"),
+        );
+        return Ok(reply);
+    }
     drop_untrusted_headers(req.headers_mut());
     let conn = Conn {
         secure: true,

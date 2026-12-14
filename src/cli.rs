@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -126,6 +127,9 @@ enum Command {
         /// Let anyone in, whatever `bird share:mail` says
         #[arg(long, conflicts_with = "mail")]
         public: bool,
+        /// Don't wait until the address works
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Show or set the email addresses that shared sites let in from now on:
     /// `bird share:mail me@example.com`, or `off` for anyone (the default)
@@ -375,7 +379,12 @@ pub fn main() -> Result<()> {
             Ok(())
         }
         Command::Open { name } => open(name),
-        Command::Share { name, mail, public } => share(name, &mail, public),
+        Command::Share {
+            name,
+            mail,
+            public,
+            no_wait,
+        } => share(name, &mail, public, !no_wait),
         Command::ShareMail { addresses } => share_mail(&addresses),
         Command::Unshare { name, all } => unshare(name, all),
 
@@ -503,7 +512,7 @@ fn status() -> Result<()> {
                         None => "anyone".into(),
                     }),
                     if t["ready"] == false {
-                        "  (does not work yet: not in DNS)"
+                        "  (does not work yet)"
                     } else {
                         ""
                     }
@@ -950,7 +959,7 @@ fn mail_rules(values: &[String]) -> Result<Vec<String>> {
     Ok(rules)
 }
 
-fn share(name: Option<String>, mail: &[String], public: bool) -> Result<()> {
+fn share(name: Option<String>, mail: &[String], public: bool, wait: bool) -> Result<()> {
     let cfg = Config::load()?;
     let name = target_site_or_proxy(&cfg, name)?;
     let domain = cfg.domain(&name);
@@ -967,7 +976,7 @@ fn share(name: Option<String>, mail: &[String], public: bool) -> Result<()> {
     if ui::is_tty() {
         eprintln!(
             "{}",
-            dim("Opening a tunnel (usually takes 10 to 20 seconds)…")
+            dim("Opening a tunnel, and waiting until its address works…")
         );
     }
     let reply = control::send_and_wait(
@@ -978,17 +987,18 @@ fn share(name: Option<String>, mail: &[String], public: bool) -> Result<()> {
     let url = reply["url"]
         .as_str()
         .context("the daemon gave no address")?;
+    let ready = reply["ready"] == true || (wait && wait_until_shared(&name, url)?);
     ui::ok(format!("{domain} → {}", bold(url)));
     let who = match mail_list(&reply["mail"]) {
         Some(mail) => format!("only {mail} can use the site, with a code sent by email,"),
         None => "anyone with the address can use the site,".into(),
     };
     println!("  {}", dim(&format!("{who} until `bird unshare {name}`")));
-    if reply["ready"] == false {
+    if !ready {
         ui::warn(
-            "the address does not work yet: Cloudflare has not put it in DNS, which can take some \
-             minutes. Don't open it before `bird status` stops saying so, or your browser may \
-             remember for a while that it doesn't exist",
+            "the address does not work yet: Cloudflare can take some minutes. Don't open it before \
+             `bird status` stops saying so, or your computer remembers for a while that it \
+             doesn't exist. `bird share` again waits for it",
         );
     }
     if let Some(Target::Site(site)) = sites::find_target(&cfg, &name)
@@ -1000,6 +1010,26 @@ fn share(name: Option<String>, mail: &[String], public: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Waits until the address of a shared site works; false if that takes long.
+fn wait_until_shared(name: &str, url: &str) -> Result<bool> {
+    // Coding agents tend to give a command two minutes.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline {
+        let status = control::send(json!({"cmd": "status"}))?;
+        let tunnel = status["tunnels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["site"] == name && t["url"] == url)
+            .context("the tunnel was closed before its address worked")?;
+        if tunnel["ready"] == true {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Ok(false)
 }
 
 /// The addresses in a tunnel's `mail`, or `None` if it is open to anyone.

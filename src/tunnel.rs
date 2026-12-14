@@ -31,13 +31,12 @@ use crate::server;
 
 /// How long cloudflared may take to get an address and connect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long to wait for the new name to appear in DNS after that.
-const DNS_TIMEOUT: Duration = Duration::from_secs(30);
-const DNS_POLL: Duration = Duration::from_millis(500);
-/// How often to look for a name that had not appeared by then.
-const DNS_RETRY: Duration = Duration::from_secs(5);
-/// How long `bird share` waits for the daemon's answer: longer than both.
-pub const REPLY_TIMEOUT: Duration = Duration::from_secs(75);
+/// How long the CLI waits for the daemon's answer: longer than that.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(45);
+/// Where Bird itself answers on a shared site, to see that its address works
+/// (see `reaches_bird`).
+pub const PROBE_PATH: &str = "/.well-known/bird-share";
+pub const PROBE_HEADER: &str = "x-bird-share";
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TunnelStatus {
@@ -46,7 +45,8 @@ pub struct TunnelStatus {
     pub url: String,
     /// Who gets in after a one-time code by email; empty: anyone.
     pub mail: Vec<String>,
-    /// Whether the address is in DNS; until then, nobody can open it.
+    /// Whether the address works: that takes Cloudflare from some seconds to
+    /// some minutes.
     pub ready: bool,
 }
 
@@ -93,12 +93,8 @@ impl Tunnels {
             .with_context(|| format!("could not bind {}", files.socket.display()))?;
         let server = AbortOnDrop(tokio::spawn(serve(listener, state.clone(), site.into())));
         let (child, log, host) = connect(&files.config, &mail).await?;
-        let found = tokio::time::timeout(DNS_TIMEOUT, wait_for_dns(&host, DNS_POLL)).await;
-        let ready = Arc::new(AtomicBool::new(found.is_ok()));
-        if found.is_err() {
-            tracing::warn!("{host} is not in DNS yet; it works once it is");
-            std::fs::write(&files.pending, "")?;
-        }
+        std::fs::write(&files.pending, "")?;
+        let ready = Arc::new(AtomicBool::new(false));
 
         let url = format!("https://{host}");
         tracing::info!("sharing {site} at {url}");
@@ -130,7 +126,7 @@ impl Tunnels {
             site: site.to_string(),
             url,
             mail,
-            ready: ready.load(Ordering::Relaxed),
+            ready: false,
         })
     }
 
@@ -194,7 +190,7 @@ impl Drop for AbortOnDrop {
 struct Files {
     socket: PathBuf,
     config: PathBuf,
-    /// There while the address is not in DNS, so that the app sees it change.
+    /// There until the address works, so that the app sees that change.
     pending: PathBuf,
 }
 
@@ -405,20 +401,64 @@ pub fn is_mail_rule(rule: &str) -> bool {
         .is_some_and(|(user, domain)| (user == "*" || plain(user)) && plain(domain))
 }
 
-/// The name appears in DNS up to some seconds after the tunnel connects. A
-/// visitor who is too early is told it doesn't exist, and resolvers remember
-/// that for a minute; so the address is not given out before it works, or
-/// with a warning if that takes too long. Asks Cloudflare's own name servers,
-/// where looking too early does no harm.
-async fn wait_for_dns(host: &str, interval: Duration) {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), in_dns(host)).await {
-            Ok(Ok(true)) => return,
-            Ok(Err(e)) => tracing::debug!("looking up {host}: {e}"),
-            _ => {}
+/// Returns once the address works. cloudflared can't say when that is: it is
+/// connected, and says so, up to minutes before Cloudflare knows the address.
+/// So it counts as working when Cloudflare has the name in DNS and passes
+/// requests for it on to this very tunnel.
+async fn wait_until_reachable(host: &str) {
+    let mut passed = 0;
+    for attempt in 0u32.. {
+        // DNS first, at Cloudflare's own name servers, where asking too early
+        // does no harm: other resolvers remember for a minute that a name
+        // doesn't exist.
+        let works = tokio::time::timeout(Duration::from_secs(10), async {
+            anyhow::Ok(in_dns(host).await? && reaches_bird(host).await?)
+        })
+        .await;
+        match works {
+            Ok(Ok(true)) => passed += 1,
+            Ok(Err(e)) => {
+                tracing::debug!("{host} does not work yet: {e:#}");
+                passed = 0;
+            }
+            _ => passed = 0,
         }
-        tokio::time::sleep(interval).await;
+        // Not all of Cloudflare's servers learn of a tunnel at the same time.
+        if passed == 3 {
+            return;
+        }
+        let pause = if attempt < 120 { 1 } else { 5 };
+        tokio::time::sleep(Duration::from_secs(pause)).await;
     }
+}
+
+/// Whether a request from the internet to the address arrives here.
+async fn reaches_bird(host: &str) -> Result<bool> {
+    // The new name is served where all of the domain is. Looking the name
+    // itself up would make this computer remember that it doesn't exist.
+    let servers: Vec<_> = tokio::net::lookup_host("trycloudflare.com:443")
+        .await?
+        .collect();
+    let reply = reqwest::Client::builder()
+        .user_agent(concat!("bird/", env!("CARGO_PKG_VERSION")))
+        .resolve_to_addrs(host, &servers)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?
+        .get(format!("https://{host}{PROBE_PATH}"))
+        .send()
+        .await?;
+    let location = reply
+        .headers()
+        .get(http::header::LOCATION)
+        .and_then(|l| l.to_str().ok());
+    Ok(reply.headers().contains_key(PROBE_HEADER) || location.is_some_and(is_sign_in))
+}
+
+/// Whether Cloudflare sends a visitor here to sign in. Requests to a protected
+/// site get no further without that, so this is as good as arriving.
+fn is_sign_in(location: &str) -> bool {
+    location.starts_with("https://login.trycloudflare.com/")
 }
 
 async fn in_dns(host: &str) -> std::io::Result<bool> {
@@ -449,13 +489,11 @@ async fn supervise(
         }
         std::future::pending::<()>().await;
     };
-    let look_up = async {
-        if !ready.load(Ordering::Relaxed) {
-            wait_for_dns(&host, DNS_RETRY).await;
-            ready.store(true, Ordering::Relaxed);
-            tracing::info!("{host} is in DNS now");
-            let _ = std::fs::remove_file(&serving.1.pending);
-        }
+    let announce = async {
+        wait_until_reachable(&host).await;
+        ready.store(true, Ordering::Relaxed);
+        tracing::info!("{host} works now");
+        let _ = std::fs::remove_file(&serving.1.pending);
         std::future::pending::<()>().await;
     };
     tokio::select! {
@@ -473,7 +511,7 @@ async fn supervise(
             state.tunnels.forget(&site, id);
         }
         () = drain => {}
-        () = look_up => {}
+        () = announce => {}
     }
     drop(serving);
 }
@@ -537,6 +575,20 @@ mod tests {
             config(Path::new("/Users/a b/.bird/run/t1-1.sock")).unwrap(),
             "ingress:\n  - service: \"unix:/Users/a b/.bird/run/t1-1.sock\"\n"
         );
+    }
+
+    #[test]
+    fn only_cloudflares_sign_in_counts_as_working() {
+        assert!(is_sign_in(
+            "https://login.trycloudflare.com/authorize?hostname=x"
+        ));
+        for other in [
+            "https://x.trycloudflare.com/login",
+            "https://login.trycloudflare.com.example.com/",
+            "/login",
+        ] {
+            assert!(!is_sign_in(other), "{other}");
+        }
     }
 
     #[test]
