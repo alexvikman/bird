@@ -495,13 +495,18 @@ fn status() -> Result<()> {
             }
             for t in s["tunnels"].as_array().into_iter().flatten() {
                 println!(
-                    "  shared   {}  {}  {}",
+                    "  shared   {}  {}  {}{}",
                     cfg.domain(t["site"].as_str().unwrap_or("?")),
                     t["url"].as_str().unwrap_or("?"),
                     dim(&match mail_list(&t["mail"]) {
                         Some(mail) => format!("only {mail}"),
                         None => "anyone".into(),
-                    })
+                    }),
+                    if t["ready"] == false {
+                        "  (does not work yet: not in DNS)"
+                    } else {
+                        ""
+                    }
                 );
             }
         }
@@ -979,6 +984,13 @@ fn share(name: Option<String>, mail: &[String], public: bool) -> Result<()> {
         None => "anyone with the address can use the site,".into(),
     };
     println!("  {}", dim(&format!("{who} until `bird unshare {name}`")));
+    if reply["ready"] == false {
+        ui::warn(
+            "the address does not work yet: Cloudflare has not put it in DNS, which can take some \
+             minutes. Don't open it before `bird status` stops saying so, or your browser may \
+             remember for a while that it doesn't exist",
+        );
+    }
     if let Some(Target::Site(site)) = sites::find_target(&cfg, &name)
         && site.docroot().join("hot").is_file()
     {

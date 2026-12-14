@@ -451,7 +451,7 @@ async fn control_command(state: &Arc<State>, req: &serde_json::Value) -> serde_j
             };
             let replace = req["replace"].as_bool().unwrap_or(false);
             match state.tunnels.open(state, site, mail, replace).await {
-                Ok(t) => json!({"ok": true, "url": t.url, "mail": t.mail}),
+                Ok(t) => json!({"ok": true, "url": t.url, "mail": t.mail, "ready": t.ready}),
                 Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
             }
         }

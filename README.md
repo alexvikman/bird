@@ -104,6 +104,9 @@ so it needs `cloudflared` (`brew install cloudflared`) but no account.
 - Only that site can be reached, not your other ones. The app sees the public
   address and the visitor's own IP address, so links and redirects work and
   nobody passes for 127.0.0.1. Xdebug is off for these requests.
+- A new address usually works after 10 to 20 seconds. When Cloudflare takes
+  longer, `bird share` says so, and `bird status` and the app show when it
+  works. Opening many tunnels in a row makes Cloudflare refuse more for a while.
 - The address lasts until `bird unshare`, or until Bird or the computer
   restarts. Sharing again gives a new one.
 - Vite's dev server can't be reached from elsewhere. Stop it and run `npm run

@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +24,6 @@ use tokio::net::{UdpSocket, UnixListener};
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 
 use crate::daemon::State;
 use crate::paths::paths;
@@ -34,6 +33,9 @@ use crate::server;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for the new name to appear in DNS after that.
 const DNS_TIMEOUT: Duration = Duration::from_secs(30);
+const DNS_POLL: Duration = Duration::from_millis(500);
+/// How often to look for a name that had not appeared by then.
+const DNS_RETRY: Duration = Duration::from_secs(5);
 /// How long `bird share` waits for the daemon's answer: longer than both.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(75);
 
@@ -44,12 +46,15 @@ pub struct TunnelStatus {
     pub url: String,
     /// Who gets in after a one-time code by email; empty: anyone.
     pub mail: Vec<String>,
+    /// Whether the address is in DNS; until then, nobody can open it.
+    pub ready: bool,
 }
 
 struct Tunnel {
     id: u32,
     url: String,
     mail: Vec<String>,
+    ready: Arc<AtomicBool>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -88,7 +93,12 @@ impl Tunnels {
             .with_context(|| format!("could not bind {}", files.socket.display()))?;
         let server = AbortOnDrop(tokio::spawn(serve(listener, state.clone(), site.into())));
         let (child, log, host) = connect(&files.config, &mail).await?;
-        wait_for_dns(&host).await;
+        let found = tokio::time::timeout(DNS_TIMEOUT, wait_for_dns(&host, DNS_POLL)).await;
+        let ready = Arc::new(AtomicBool::new(found.is_ok()));
+        if found.is_err() {
+            tracing::warn!("{host} is not in DNS yet; it works once it is");
+            std::fs::write(&files.pending, "")?;
+        }
 
         let url = format!("https://{host}");
         tracing::info!("sharing {site} at {url}");
@@ -100,9 +110,9 @@ impl Tunnels {
             state.clone(),
             site.to_string(),
             id,
-            child,
-            log,
+            (child, log),
             stopped,
+            (host, ready.clone()),
             (server, files),
         ));
         open.insert(
@@ -111,6 +121,7 @@ impl Tunnels {
                 id,
                 url: url.clone(),
                 mail: mail.clone(),
+                ready: ready.clone(),
                 stop,
                 task,
             },
@@ -119,6 +130,7 @@ impl Tunnels {
             site: site.to_string(),
             url,
             mail,
+            ready: ready.load(Ordering::Relaxed),
         })
     }
 
@@ -154,6 +166,7 @@ impl Tunnels {
                 site: site.clone(),
                 url: t.url.clone(),
                 mail: t.mail.clone(),
+                ready: t.ready.load(Ordering::Relaxed),
             })
             .collect()
     }
@@ -181,6 +194,8 @@ impl Drop for AbortOnDrop {
 struct Files {
     socket: PathBuf,
     config: PathBuf,
+    /// There while the address is not in DNS, so that the app sees it change.
+    pending: PathBuf,
 }
 
 impl Files {
@@ -191,6 +206,7 @@ impl Files {
         let files = Self {
             socket: paths().run().join(format!("{name}.sock")),
             config: paths().run().join(format!("{name}.yml")),
+            pending: paths().run().join(format!("{name}.new")),
         };
         let _ = std::fs::remove_file(&files.socket);
         std::fs::write(&files.config, config(&files.socket)?)?;
@@ -202,6 +218,7 @@ impl Drop for Files {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket);
         let _ = std::fs::remove_file(&self.config);
+        let _ = std::fs::remove_file(&self.pending);
     }
 }
 
@@ -226,12 +243,13 @@ pub fn clean_up() {
     }
 }
 
-/// `t<pid>-<id>.sock` or `.yml`
+/// `t<pid>-<id>.sock`, `.yml` or `.new`
 fn is_tunnel_file(name: &str) -> bool {
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     name.strip_prefix('t')
-        .and_then(|n| n.strip_suffix(".sock").or_else(|| n.strip_suffix(".yml")))
-        .and_then(|n| n.split_once('-'))
+        .and_then(|n| n.rsplit_once('.'))
+        .filter(|(_, kind)| matches!(*kind, "sock" | "yml" | "new"))
+        .and_then(|(n, _)| n.split_once('-'))
         .is_some_and(|(pid, id)| number(pid) && number(id))
 }
 
@@ -339,6 +357,10 @@ async fn connect(config: &Path, mail: &[String]) -> Result<(Child, Log, String)>
             bail!("cloudflared did not say that the tunnel is protected, so it was closed")
         }
         (Ok(true), Some(host)) => Ok((child, log, host)),
+        (Ok(_), _) if is_rate_limit(&problem) => bail!(
+            "Cloudflare gives out no more tunnels right now: too many were asked for. Wait some \
+             minutes and try again"
+        ),
         (Ok(_), _) => bail!("cloudflared could not open a tunnel: {problem}"),
         (Err(_), _) => bail!(
             "cloudflared did not connect within {} s. {problem}",
@@ -361,6 +383,11 @@ fn quick_tunnel_host(line: &str) -> Option<String> {
     (is_label && name != "api").then(|| format!("{name}{DOMAIN}"))
 }
 
+/// Whether Cloudflare refused a tunnel because of how many it was asked for.
+fn is_rate_limit(problem: &str) -> bool {
+    problem.contains("status 429")
+}
+
 /// Whether cloudflared says that visitors have to sign in.
 fn is_protected(line: &str) -> bool {
     line.contains("Authentication: One-Time PIN")
@@ -380,19 +407,18 @@ pub fn is_mail_rule(rule: &str) -> bool {
 
 /// The name appears in DNS up to some seconds after the tunnel connects. A
 /// visitor who is too early is told it doesn't exist, and resolvers remember
-/// that for a minute; so the address is not given out before it works. Asks
-/// Cloudflare's own name servers, where looking too early does no harm.
-async fn wait_for_dns(host: &str) {
-    let deadline = Instant::now() + DNS_TIMEOUT;
-    while Instant::now() < deadline {
+/// that for a minute; so the address is not given out before it works, or
+/// with a warning if that takes too long. Asks Cloudflare's own name servers,
+/// where looking too early does no harm.
+async fn wait_for_dns(host: &str, interval: Duration) {
+    loop {
         match tokio::time::timeout(Duration::from_secs(2), in_dns(host)).await {
             Ok(Ok(true)) => return,
             Ok(Err(e)) => tracing::debug!("looking up {host}: {e}"),
             _ => {}
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(interval).await;
     }
-    tracing::warn!("{host} is not in DNS yet; it may take a minute to work");
 }
 
 async fn in_dns(host: &str) -> std::io::Result<bool> {
@@ -411,15 +437,24 @@ async fn supervise(
     state: Arc<State>,
     site: String,
     id: u32,
-    mut child: Child,
-    mut log: Log,
+    (mut child, mut log): (Child, Log),
     stopped: oneshot::Receiver<()>,
+    (host, ready): (String, Arc<AtomicBool>),
     serving: (AbortOnDrop, Files),
 ) {
     // cloudflared blocks if nobody reads what it writes.
     let drain = async {
         while let Ok(Some(line)) = log.next_line().await {
             tracing::debug!("cloudflared: {line}");
+        }
+        std::future::pending::<()>().await;
+    };
+    let look_up = async {
+        if !ready.load(Ordering::Relaxed) {
+            wait_for_dns(&host, DNS_RETRY).await;
+            ready.store(true, Ordering::Relaxed);
+            tracing::info!("{host} is in DNS now");
+            let _ = std::fs::remove_file(&serving.1.pending);
         }
         std::future::pending::<()>().await;
     };
@@ -438,6 +473,7 @@ async fn supervise(
             state.tunnels.forget(&site, id);
         }
         () = drain => {}
+        () = look_up => {}
     }
     drop(serving);
 }
@@ -504,9 +540,20 @@ mod tests {
     }
 
     #[test]
+    fn knows_when_cloudflare_refuses() {
+        assert!(is_rate_limit(
+            "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed"
+        ));
+        assert!(!is_rate_limit(
+            "quick tunnel provisioning failed with status 500: [1101] Worker threw exception"
+        ));
+    }
+
+    #[test]
     fn only_tunnel_files_are_cleaned_up() {
         assert!(is_tunnel_file("t123-1.sock"));
         assert!(is_tunnel_file("t123-12.yml"));
+        assert!(is_tunnel_file("t123-12.new"));
         for other in [
             "bird.sock",
             "php-8.4.sock",
