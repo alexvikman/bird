@@ -5,8 +5,14 @@
 //! user. Under systemd (Linux) it runs as the user with CAP_NET_BIND_SERVICE
 //! only, binds the ports itself and drops the capability right after.
 //! Started by hand, it binds the configured ports itself.
+//!
+//! Under launchd a restart doesn't end the process: it becomes the installed
+//! binary (exec) and keeps the sockets. launchd would only start an updated
+//! Bird after 10 seconds: macOS holds the service to the signature of the old
+//! binary, so the first try is killed, and the next one has to wait.
 
 use std::net::SocketAddr;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,6 +22,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+use hyper_util::server::graceful::GracefulShutdown;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UdpSocket, UnixListener};
@@ -29,6 +36,9 @@ use crate::server::{self, Conn, ResponseBody};
 use crate::tunnel::Tunnels;
 use crate::{dns, tls};
 
+/// How long a restart waits for requests that are being answered.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub struct State {
     config: RwLock<Arc<Config>>,
     config_checked: Mutex<(Instant, Option<SystemTime>)>,
@@ -39,6 +49,8 @@ pub struct State {
     /// Ports actually listened on; port changes in the config need a restart.
     ports: (u16, u16),
     shutdown: Notify,
+    /// Like `shutdown`, but Bird comes back.
+    restart: Notify,
     /// Whether this runs as the installed service (launchd or systemd).
     service: std::sync::atomic::AtomicBool,
 }
@@ -61,6 +73,7 @@ impl State {
             started: Instant::now(),
             ports,
             shutdown: Notify::new(),
+            restart: Notify::new(),
             service: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -98,6 +111,7 @@ pub fn run(
     http_port: Option<u16>,
     https_port: Option<u16>,
     log_file: Option<std::path::PathBuf>,
+    listen_fds: &[RawFd],
 ) -> Result<()> {
     // Under systemd the daemon writes its own log file (see linux.rs).
     if let Some(path) = &log_file {
@@ -116,13 +130,50 @@ pub fn run(
         .with_target(false)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
-    tokio::runtime::Builder::new_multi_thread()
+    let inherited = match *listen_fds {
+        [http, https] => Some((
+            crate::sys::inherited_listener(http)?,
+            crate::sys::inherited_listener(https)?,
+        )),
+        _ => None,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(main(http_port, https_port))
+        .build()?;
+    let sockets = runtime.block_on(main(http_port, https_port, inherited))?;
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    if let Some(sockets) = sockets
+        && let Err(e) = become_installed(&sockets)
+    {
+        // Ending lets launchd start it instead.
+        tracing::warn!("could not restart in place: {e}");
+    }
+    Ok(())
 }
 
-async fn main(http_port: Option<u16>, https_port: Option<u16>) -> Result<()> {
+/// The HTTP and HTTPS sockets, for the Bird that takes over.
+type Sockets = [OwnedFd; 2];
+
+/// Turns this process into the bird that is installed now; only returns if
+/// that fails. Who connects meanwhile waits in the sockets' queue.
+fn become_installed(sockets: &Sockets) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    for socket in sockets {
+        crate::sys::keep_on_exec(socket.as_fd(), true)?;
+    }
+    let fds = sockets.each_ref().map(|s| s.as_raw_fd().to_string());
+    Err(std::process::Command::new(paths().bird_binary())
+        .args(["daemon", "--listen-fds", &fds.join(",")])
+        .exec())
+}
+
+/// Serves until told to stop. Returns the sockets if Bird is to go on as the
+/// installed binary.
+async fn main(
+    http_port: Option<u16>,
+    https_port: Option<u16>,
+    inherited: Option<(std::net::TcpListener, std::net::TcpListener)>,
+) -> Result<Option<Sockets>> {
     paths().ensure_dirs()?;
     // launchd starts daemons with a soft limit of 256 open files, which
     // connections, php-fpm sockets and log files use up quickly.
@@ -160,9 +211,24 @@ async fn main(http_port: Option<u16>, https_port: Option<u16>) -> Result<()> {
     let tls_config = tls::server_config(tls::CertResolver::new(tls::Ca::load()?, state.clone()))?;
     let acceptor = TlsAcceptor::from(Arc::new(tls_config));
 
-    let (http, from_launchd) =
-        listener("http", SocketAddr::from((cfg.listen, cfg.http_port))).await?;
-    let (https, _) = listener("https", SocketAddr::from((cfg.listen, cfg.https_port))).await?;
+    let (http, https, from_launchd) = match inherited {
+        Some((http, https)) => (handed_over(http)?, handed_over(https)?, true),
+        None => {
+            let (http, from_launchd) =
+                listener("http", SocketAddr::from((cfg.listen, cfg.http_port))).await?;
+            let (https, _) =
+                listener("https", SocketAddr::from((cfg.listen, cfg.https_port))).await?;
+            (http, https, from_launchd)
+        }
+    };
+    let sockets = if from_launchd {
+        Some([
+            http.as_fd().try_clone_to_owned()?,
+            https.as_fd().try_clone_to_owned()?,
+        ])
+    } else {
+        None
+    };
     // systemd sets INVOCATION_ID for the processes of a unit.
     let under_systemd = std::env::var_os("INVOCATION_ID").is_some();
     state.service.store(
@@ -186,8 +252,16 @@ async fn main(http_port: Option<u16>, https_port: Option<u16>) -> Result<()> {
         cfg.tld
     );
 
-    tokio::spawn(accept_loop(http, state.clone(), None));
-    tokio::spawn(accept_loop(https, state.clone(), Some(acceptor)));
+    let open = Arc::new(GracefulShutdown::new());
+    let accepting = [
+        tokio::spawn(accept_loop(http, state.clone(), None, open.clone())),
+        tokio::spawn(accept_loop(
+            https,
+            state.clone(),
+            Some(acceptor),
+            open.clone(),
+        )),
+    ];
     tokio::spawn(dns::serve(dns_socket, state.clone()));
     tokio::spawn(control_loop(control, state.clone()));
     tokio::spawn(idle_reaper(state.clone()));
@@ -195,18 +269,41 @@ async fn main(http_port: Option<u16>, https_port: Option<u16>) -> Result<()> {
     tokio::spawn(cert_sync(state.clone()));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-        _ = state.shutdown.notified() => {}
+    let restart = tokio::select! {
+        _ = tokio::signal::ctrl_c() => false,
+        _ = term.recv() => false,
+        _ = state.shutdown.notified() => false,
+        _ = state.restart.notified() => true,
+    };
+    tracing::info!(
+        "{}",
+        if restart {
+            "restarting"
+        } else {
+            "shutting down"
+        }
+    );
+    if restart && sockets.is_some() {
+        // New connections are for the Bird that takes over.
+        for task in accepting {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(open) = Arc::into_inner(open) {
+            let _ = tokio::time::timeout(DRAIN_TIMEOUT, open.shutdown()).await;
+        }
     }
-    tracing::info!("shutting down");
     // Not longer: one that is still opening would hold up the restart, and is
     // killed with the runtime.
     let _ = tokio::time::timeout(Duration::from_secs(4), state.tunnels.close(None)).await;
     state.fpm.stop(None).await;
     let _ = std::fs::remove_file(paths().control_socket());
-    Ok(())
+    Ok(sockets.filter(|_| restart))
+}
+
+fn handed_over(listener: std::net::TcpListener) -> Result<TcpListener> {
+    listener.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(listener)?)
 }
 
 /// A listener handed over by launchd (socket activation), or one we bind
@@ -218,8 +315,7 @@ async fn listener(name: &str, addr: SocketAddr) -> Result<(TcpListener, bool)> {
         // SAFETY: launchd made this socket for Bird and hands it over once;
         // nothing else holds or closes the fd, so the listener may own it.
         let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
-        std_listener.set_nonblocking(true)?;
-        return Ok((TcpListener::from_std(std_listener)?, true));
+        return Ok((handed_over(std_listener)?, true));
     }
     let listener = TcpListener::bind(addr).await.with_context(|| {
         format!(
@@ -230,7 +326,12 @@ async fn listener(name: &str, addr: SocketAddr) -> Result<(TcpListener, bool)> {
     Ok((listener, false))
 }
 
-async fn accept_loop(listener: TcpListener, state: Arc<State>, tls: Option<TlsAcceptor>) {
+async fn accept_loop(
+    listener: TcpListener,
+    state: Arc<State>,
+    tls: Option<TlsAcceptor>,
+    open: Arc<GracefulShutdown>,
+) {
     loop {
         let (stream, remote) = match listener.accept().await {
             Ok(c) => c,
@@ -244,6 +345,7 @@ async fn accept_loop(listener: TcpListener, state: Arc<State>, tls: Option<TlsAc
         let local = stream.local_addr().unwrap_or(remote);
         let state = state.clone();
         let tls = tls.clone();
+        let watcher = open.watcher();
         tokio::spawn(async move {
             let conn = Conn {
                 secure: tls.is_some(),
@@ -263,9 +365,9 @@ async fn accept_loop(listener: TcpListener, state: Arc<State>, tls: Option<TlsAc
                         .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
                     {
                         Ok(tls_stream) => {
-                            builder
-                                .serve_connection_with_upgrades(TokioIo::new(tls_stream), service)
-                                .await
+                            let conn = builder
+                                .serve_connection_with_upgrades(TokioIo::new(tls_stream), service);
+                            watcher.watch(conn).await
                         }
                         Err(e) => {
                             tracing::debug!("tls handshake from {remote}: {e}");
@@ -274,9 +376,9 @@ async fn accept_loop(listener: TcpListener, state: Arc<State>, tls: Option<TlsAc
                     }
                 }
                 None => {
-                    builder
-                        .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                        .await
+                    let conn =
+                        builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+                    watcher.watch(conn).await
                 }
             };
             if let Err(e) = result {
@@ -462,6 +564,10 @@ async fn control_command(state: &Arc<State>, req: &serde_json::Value) -> serde_j
         }
         Some("shutdown") => {
             state.shutdown.notify_one();
+            json!({"ok": true})
+        }
+        Some("restart") => {
+            state.restart.notify_one();
             json!({"ok": true})
         }
         other => json!({"ok": false, "error": format!("unknown command {other:?}")}),

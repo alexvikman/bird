@@ -280,6 +280,9 @@ enum Command {
         /// Write the log here instead of to stdout/stderr (the systemd service)
         #[arg(long, hide = true)]
         log_file: Option<PathBuf>,
+        /// The open HTTP and HTTPS sockets of the Bird this one takes over from
+        #[arg(long, hide = true, value_delimiter = ',')]
+        listen_fds: Vec<std::os::fd::RawFd>,
     },
     /// Print everything about this Bird as JSON (used by the menu bar app)
     #[command(hide = true)]
@@ -433,7 +436,8 @@ pub fn main() -> Result<()> {
             http_port,
             https_port,
             log_file,
-        } => crate::daemon::run(http_port, https_port, log_file),
+            listen_fds,
+        } => crate::daemon::run(http_port, https_port, log_file, &listen_fds),
         Command::State { available } => state(available),
         Command::SystemInstall { user, group, home } => {
             install::system_install(&user, &group, &home)
@@ -554,10 +558,11 @@ fn human_duration(secs: u64) -> String {
 fn restart(version: Option<String>, daemon: bool) -> Result<()> {
     if daemon {
         let launchd = install::running_as_service().context("the bird daemon is not running")?;
-        control::send(json!({"cmd": "shutdown"}))?;
         if launchd {
-            ui::ok("daemon restarting (launchd starts it again)");
+            control::restart_service()?;
+            ui::ok("daemon restarting");
         } else {
+            control::send(json!({"cmd": "shutdown"}))?;
             ui::warn("stopped the foreground daemon; start it again with `bird daemon`");
         }
         return Ok(());

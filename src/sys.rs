@@ -72,6 +72,38 @@ pub fn redirect_output(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether the next program this process turns into (exec) gets `fd` too.
+pub fn keep_on_exec(fd: std::os::fd::BorrowedFd, keep: bool) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let flags = if keep { 0 } else { libc::FD_CLOEXEC };
+    // SAFETY: F_SETFD takes an integer and touches no memory; fd is open.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Takes over a listening socket that the program before this one kept open
+/// for it (see `keep_on_exec`). Anything else is refused.
+pub fn inherited_listener(fd: std::os::fd::RawFd) -> std::io::Result<std::net::TcpListener> {
+    use std::os::fd::{AsFd, FromRawFd};
+    if fd <= libc::STDERR_FILENO {
+        return Err(std::io::Error::other(format!("{fd} is not a listener")));
+    }
+    // macOS can't say whether a socket listens, but asking it to again
+    // changes nothing for one that does, and fails for anything else.
+    // SAFETY: listen takes two integers and touches no memory; a number that
+    // is no open socket gives an error.
+    if unsafe { libc::listen(fd, libc::SOMAXCONN) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is an open listening socket. This runs once, at start, for
+    // numbers the previous program gave: nothing else here owns them.
+    let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    keep_on_exec(listener.as_fd(), false)?;
+    Ok(listener)
+}
+
 /// Raises the soft limit on open files to the hard limit (at most 10240,
 /// the most macOS accepts even when the hard limit is "unlimited").
 pub fn raise_open_files_limit() -> std::io::Result<()> {
@@ -148,6 +180,21 @@ pub fn drop_capabilities() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_over_listeners_only() {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let taken = inherited_listener(listener.into_raw_fd()).unwrap();
+        assert_eq!(taken.local_addr().unwrap(), addr);
+
+        let connected = std::net::TcpStream::connect(addr).unwrap();
+        assert!(inherited_listener(connected.as_raw_fd()).is_err());
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(inherited_listener(file.as_raw_fd()).is_err());
+        assert!(inherited_listener(-1).is_err());
+    }
 
     #[test]
     fn refuses_process_groups() {

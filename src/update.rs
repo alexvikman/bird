@@ -299,7 +299,7 @@ pub fn self_update(check_only: bool) -> Result<()> {
 
     // The daemon keeps running the old binary until it restarts.
     if install::running_as_service() == Some(true) {
-        control::send(json!({"cmd": "shutdown"}))?;
+        control::restart_service()?;
         ui::ok("restarting the bird daemon with the new version");
     } else if control::is_running() {
         ui::warn("restart `bird daemon` to run the new version");

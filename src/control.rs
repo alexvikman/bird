@@ -34,6 +34,15 @@ pub fn send_and_wait(request: Value, timeout: Duration) -> Result<Value> {
     Ok(reply)
 }
 
+/// Restarts the daemon of the installed service, with the binary that is
+/// installed now.
+pub fn restart_service() -> Result<()> {
+    // Up to 0.4.22 it could only end, for launchd or systemd to start it.
+    send(serde_json::json!({"cmd": "restart"}))
+        .or_else(|_| send(serde_json::json!({"cmd": "shutdown"})))
+        .map(drop)
+}
+
 pub fn is_running() -> bool {
     send(serde_json::json!({"cmd": "status"})).is_ok()
 }
