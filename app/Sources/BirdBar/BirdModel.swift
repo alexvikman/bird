@@ -56,6 +56,8 @@ struct Tunnel: Decodable {
     let url: String
     /// Who gets in; empty is anyone.
     let mail: [String]
+    /// False until the address is in DNS; nobody can open it before that.
+    let ready: Bool?
 }
 
 struct Pool: Decodable, Identifiable {

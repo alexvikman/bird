@@ -328,6 +328,7 @@ struct ShareRows: View {
                 Spacer(minLength: 8)
                 Button("Copy") { model.copy(url) }
                 Button("Open") { model.open(url) }
+                    .disabled(tunnel?.ready == false)
             }
             .controlSize(.small)
             .cardRow()
@@ -337,9 +338,11 @@ struct ShareRows: View {
 
     private func caption(_ tunnel: Tunnel?) -> String {
         guard let tunnel else { return "At a random address, through a Cloudflare tunnel." }
-        return tunnel.mail.isEmpty
+        let who = tunnel.mail.isEmpty
             ? "Anyone with the address can use the site."
             : "Only \(tunnel.mail.joined(separator: ", ")) can use the site."
+        guard tunnel.ready == false else { return who }
+        return who + " It does not work yet: Cloudflare can take some minutes, and this text changes when it does."
     }
 }
 
