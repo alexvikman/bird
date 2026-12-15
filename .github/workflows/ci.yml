@@ -9,7 +9,13 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
 
 permissions:
   contents: read
@@ -36,20 +42,25 @@ jobs:
           persist-credentials: false
 
       # rustup is preinstalled on the runners; no third-party toolchain action.
-      - name: Rust toolchain
+      - id: rust
+        name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
           rustc --version
+          echo "version=$(rustc --version | awk '{print $2 "-" $3}' | tr -d '()')" >> "$GITHUB_OUTPUT"
 
+      # Skip registry/src (unpacked quickly from registry/cache) and scope the
+      # key to rustc's version so compiler upgrades start with a clean target/.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
+          key: cargo-debug-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-debug-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
 
       - name: Format
         run: cargo fmt --check
@@ -74,10 +85,36 @@ jobs:
 
       # The app carries the bird command, so build.sh builds that too; the
       # installer package is made from the app.
-      - name: Rust toolchain
+      - id: toolchains
+        name: Toolchains
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+          rustc --version
+          swift --version
+          echo "rust=$(rustc --version | awk '{print $2 "-" $3}' | tr -d '()')" >> "$GITHUB_OUTPUT"
+          echo "swift=$(swift --version 2>&1 | sed -n 's/.*Swift version \([^ ]*\).*/\1/p' | head -n1)" >> "$GITHUB_OUTPUT"
+
+      # Separate key from the `rust` job so release and debug target/ caches
+      # do not overwrite each other.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchains.outputs.rust }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchains.outputs.rust }}-
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: app/.build
+          key: swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchains.outputs.swift }}-${{ hashFiles('app/Package.swift') }}
+          restore-keys: swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchains.outputs.swift }}-
+
+      - name: Test Bird.app
+        run: swift test --package-path app
 
       - name: Build Bird.app
         run: |
