@@ -38,9 +38,11 @@ struct PhpPane: View {
         return [
             HeaderAction(
                 title: "Update All", icon: "arrow.down.circle",
-                help: "Install every PHP update", prominent: true, disabled: model.activity != nil
+                help: "Install every PHP update", prominent: true, disabled: model.isBusy
             ) {
-                model.perform(["php:update"], activity: "Updating PHP…", then: { await model.loadAvailable() })
+                model.perform(
+                    ["php:update"], activity: "Updating PHP…", timeout: nil,
+                    then: { await model.loadAvailable() })
             },
         ]
     }
@@ -75,7 +77,12 @@ struct PhpPane: View {
                 set: { if !$0 { ui.removeCandidate = nil } }),
             presenting: ui.removeCandidate
         ) { minor in
-            Button("Remove", role: .destructive) { model.perform("php:remove", minor) }
+            Button("Remove", role: .destructive) {
+                model.perform(["php:remove", minor], activity: "Removing PHP \(minor)…") {
+                    model.clearPhpUpdate(for: minor)
+                    await model.loadAvailable()
+                }
+            }
         } message: { minor in
             let users = state.sites.filter { $0.php == minor }.map(\.domain)
             Text(users.isEmpty
@@ -95,14 +102,23 @@ struct PhpPane: View {
             .paneRow()
             .tag(PhpUI.all)
             GroupLabel(title: "Installed").paneLabel()
-            ForEach(rows.filter { $0.installed != nil }) { row in
-                if let php = row.installed {
-                    PhpInstalledRow(
-                        php: php, isGlobal: state.php == php.minor, inUse: state.usesPool(php.minor),
-                        update: model.updates[php.minor]
-                    )
+            let installed = rows.filter { $0.installed != nil }
+            if installed.isEmpty {
+                Text("None installed")
+                    .font(.callout)
+                    .foregroundStyle(.tertiary)
                     .paneRow()
-                    .tag(row.id)
+                    .notSelectable()
+            } else {
+                ForEach(installed) { row in
+                    if let php = row.installed {
+                        PhpInstalledRow(
+                            php: php, isGlobal: state.php == php.minor, inUse: state.usesPool(php.minor),
+                            update: model.updates[php.minor]
+                        )
+                        .paneRow()
+                        .tag(row.id)
+                    }
                 }
             }
             let others = rows.filter { $0.installed == nil }
@@ -114,6 +130,27 @@ struct PhpPane: View {
                         .paneRow()
                         .tag(row.id)
                 }
+            } else if model.loadingAvailable && model.available == nil {
+                GroupLabel(title: "Not installed").paneLabel()
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading…").font(.callout).foregroundStyle(.secondary)
+                }
+                .paneRow()
+                .notSelectable()
+            } else if let err = model.availableError, model.available == nil {
+                GroupLabel(title: "Not installed").paneLabel()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                    Button("Try Again") { Task { await model.loadAvailable() } }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
+                .paneRow()
+                .notSelectable()
             }
         }
         .paneList()
@@ -127,11 +164,11 @@ struct PhpPane: View {
         ) {
             Button(row.latest.map { "Install \($0)" } ?? "Install") {
                 model.perform(
-                    ["php:install", row.minor], activity: "Installing PHP \(row.minor)…",
+                    ["php:install", row.minor], activity: "Installing PHP \(row.minor)…", timeout: nil,
                     then: { await model.loadAvailable() })
             }
             .buttonStyle(.borderedProminent)
-            .disabled(model.activity != nil)
+            .disabled(model.isBusy)
         }
     }
 }
@@ -191,36 +228,38 @@ private struct PhpDetail: View {
             if let update {
                 Button(update == php.version ? "Update Build" : "Update to \(update)") {
                     model.perform(
-                        ["php:update", php.minor], activity: "Updating PHP \(php.minor)…",
+                        ["php:update", php.minor], activity: "Updating PHP \(php.minor)…", timeout: nil,
                         then: { await model.loadAvailable() })
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(model.activity != nil)
+                .disabled(model.isBusy)
                 .help(update == php.version
                     ? "Bird has rebuilt PHP \(php.version), e.g. with fixes or other extensions"
                     : "Install PHP \(update)")
             }
             if !isGlobal {
                 Button("Make Global") { model.perform("use", php.minor) }
-                    .disabled(model.activity != nil)
+                    .disabled(model.isBusy)
                     .help("Use it for the php command and every site that does not pin another version")
             }
             MoreMenu {
                 Button("Copy Version") { model.copy(php.version) }
                 Divider()
-                Button("Remove…", action: remove).disabled(model.activity != nil)
+                Button("Remove…", action: remove).disabled(model.isBusy)
             }
         } content: {
-            Card(title: "Limits", footer: "An empty field uses the value shown in it, set for all versions or in php.ini.") {
+            Card(title: "Limits", footer: "An empty field uses the value shown in it, set for all versions or in php.ini. Press Return or Save to apply.") {
                 LimitRow(
                     title: "Memory limit", caption: "For PHP \(php.minor) only, in MB; -1 for no limit.",
-                    value: php.memoryMbOverride, placeholder: state.phpMemoryMb ?? php.memoryMb
-                ) { model.setLimit("--memory", $0, php: php.minor) }
+                    value: php.memoryMbOverride, placeholder: state.phpMemoryMb ?? php.memoryMb,
+                    allowUnlimited: true, disabled: model.isBusy
+                ) { await model.setLimitAsync("--memory", $0, php: php.minor) }
                 Divider()
                 LimitRow(
                     title: "Largest upload", caption: "For PHP \(php.minor) only, in MB.",
-                    value: php.uploadMbOverride, placeholder: state.phpUploadMb ?? php.uploadMb
-                ) { model.setLimit("--upload", $0, php: php.minor) }
+                    value: php.uploadMbOverride, placeholder: state.phpUploadMb ?? php.uploadMb,
+                    allowUnlimited: false, disabled: model.isBusy
+                ) { await model.setLimitAsync("--upload", $0, php: php.minor) }
             }
             if !users.isEmpty {
                 Card(title: "Used by \(counted(users.count, "site", "sites"))") {
@@ -277,16 +316,21 @@ private struct PhpShared: View {
                     title: "Global version",
                     caption: "For the php command, and sites that don't pin another."
                 ) {
-                    Picker("Global version", selection: Binding(
-                        get: { state.php ?? "" },
-                        set: { model.perform("use", $0) }
-                    )) {
-                        ForEach(state.phpVersions.reversed()) { v in
-                            Text("PHP \(v.minor)").tag(v.minor)
+                    if state.phpVersions.isEmpty {
+                        Text("None installed").foregroundStyle(.secondary)
+                    } else {
+                        Picker("Global version", selection: Binding(
+                            get: { state.php ?? "" },
+                            set: { if !$0.isEmpty { model.perform("use", $0) } }
+                        )) {
+                            ForEach(state.phpVersions.reversed()) { v in
+                                Text("PHP \(v.minor)").tag(v.minor)
+                            }
                         }
+                        .labelsHidden()
+                        .fixedSize()
+                        .disabled(model.isBusy)
                     }
-                    .labelsHidden()
-                    .fixedSize()
                 }
                 Divider()
                 ToggleRow(
@@ -295,6 +339,7 @@ private struct PhpShared: View {
                     isOn: Binding(
                         get: { state.opcache },
                         set: { model.perform("opcache", $0 ? "on" : "off") }))
+                    .disabled(model.isBusy)
                 Divider()
                 SettingRow(title: "Xdebug", caption: xdebugCaption) {
                     Picker("Xdebug", selection: Binding(
@@ -307,18 +352,21 @@ private struct PhpShared: View {
                     }
                     .labelsHidden()
                     .fixedSize()
+                    .disabled(model.isBusy)
                 }
             }
-            Card(title: "Limits", footer: "An empty field uses the value in each version's php.ini.") {
+            Card(title: "Limits", footer: "An empty field uses the value in each version's php.ini. Press Return or Save to apply.") {
                 LimitRow(
                     title: "Memory limit", caption: "The most a script may use, in MB; -1 for no limit.",
-                    value: state.phpMemoryMb, placeholder: global?.memoryMb
-                ) { model.setLimit("--memory", $0) }
+                    value: state.phpMemoryMb, placeholder: global?.memoryMb,
+                    allowUnlimited: true, disabled: model.isBusy
+                ) { await model.setLimitAsync("--memory", $0) }
                 Divider()
                 LimitRow(
                     title: "Largest upload", caption: "In MB. Form posts may be as large.",
-                    value: state.phpUploadMb, placeholder: global?.uploadMb
-                ) { model.setLimit("--upload", $0) }
+                    value: state.phpUploadMb, placeholder: global?.uploadMb,
+                    allowUnlimited: false, disabled: model.isBusy
+                ) { await model.setLimitAsync("--upload", $0) }
             }
         }
     }
@@ -334,33 +382,101 @@ private struct PhpShared: View {
 
 extension BirdModel {
     /// A limit in MB for all versions, or for one; nil removes it.
-    func setLimit(_ flag: String, _ mb: Int?, php: String? = nil) {
+    func setLimitAsync(_ flag: String, _ mb: Int?, php: String? = nil) async -> Bool {
         var args = ["php:limits", flag, mb.map(String.init) ?? "default"]
         if let php { args += ["--php", php] }
-        perform(args)
+        let result = await performAsync(args)
+        return result.status == 0
     }
 }
 
-/// A title and caption on the left, a number field in MB on the right. An
-/// empty field means "not set"; the placeholder shows what applies then.
+private final class LimitFieldUI: ObservableObject {
+    @Published var text = ""
+    @Published var validationError: String?
+    var initialized = false
+}
+
+/// A title and caption on the left, a validated number field in MB on the right.
+/// An empty field means "not set"; the placeholder shows what applies then.
 private struct LimitRow: View {
     let title: String
     let caption: String
     let value: Int?
     let placeholder: Int?
-    let set: (Int?) -> Void
+    let allowUnlimited: Bool
+    let disabled: Bool
+    let set: (Int?) async -> Bool
+    @StateObject private var ui = LimitFieldUI()
+
+    private var savedText: String { value.map(String.init) ?? "" }
+
+    private var hasChanges: Bool {
+        ui.text.trimmingCharacters(in: .whitespacesAndNewlines) != savedText
+    }
 
     var body: some View {
-        SettingRow(title: title, caption: caption) {
-            TextField(
-                title,
-                value: Binding(get: { value }, set: { if $0 != value { set($0) } }),
-                format: .number.grouping(.never),
-                prompt: Text(placeholder.map { String($0) } ?? ""))
-                .labelsHidden()
-                .textFieldStyle(.roundedBorder)
-                .multilineTextAlignment(.trailing)
-                .frame(width: 80)
+        VStack(alignment: .leading, spacing: 4) {
+            SettingRow(title: title, caption: caption) {
+                HStack(spacing: 6) {
+                    TextField(
+                        title,
+                        text: $ui.text,
+                        prompt: Text(placeholder.map { String($0) } ?? ""))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 80)
+                        .disabled(disabled)
+                        .onChange(of: ui.text) { _ in ui.validationError = nil }
+                        .onSubmit(save)
+                        .onExitCommand(perform: revert)
+                    if hasChanges {
+                        Button("Save", action: save)
+                            .disabled(disabled)
+                    }
+                }
+            }
+            if let err = ui.validationError {
+                ErrorText(error: err)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
+        }
+        .onAppear {
+            if !ui.initialized {
+                ui.text = savedText
+                ui.initialized = true
+            }
+        }
+        .onChange(of: value) { next in
+            ui.text = next.map(String.init) ?? ""
+            ui.validationError = nil
+        }
+    }
+
+    private func revert() {
+        ui.text = savedText
+        ui.validationError = nil
+    }
+
+    private func save() {
+        guard !disabled else { return }
+        let parsed = Validation.phpLimit(ui.text, allowUnlimited: allowUnlimited)
+        if let err = parsed.error {
+            ui.validationError = err
+            return
+        }
+        guard parsed.value != value else {
+            ui.text = savedText
+            ui.validationError = nil
+            return
+        }
+        Task {
+            let ok = await set(parsed.value)
+            if ok {
+                ui.text = parsed.value.map(String.init) ?? ""
+                ui.validationError = nil
+            }
         }
     }
 }

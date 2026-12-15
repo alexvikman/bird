@@ -27,10 +27,14 @@ struct SitesPane: View {
             actions: [
                 HeaderAction(
                     title: "Park Folder…", icon: "folder.badge.plus",
-                    help: "Serve every project in a folder as <project>.\(state.tld)", run: parkFolder),
+                    help: "Serve every project in a folder as <project>.\(state.tld)",
+                    disabled: model.isBusy,
+                    run: parkFolder),
                 HeaderAction(
                     title: "Link Site…", icon: "plus",
-                    help: "Serve one project folder as <folder>.\(state.tld)", run: linkFolder),
+                    help: "Serve one project folder as <folder>.\(state.tld)",
+                    disabled: model.isBusy,
+                    run: linkFolder),
             ],
             refresh: model.refresh
         ) {
@@ -40,7 +44,10 @@ struct SitesPane: View {
                     text: "Link a project to serve it as <folder>.\(state.tld), or park a folder to serve every project in it. Nothing in them is changed."
                 ) {
                     Button("Park Folder…", action: parkFolder)
-                    Button("Link Site…", action: linkFolder).buttonStyle(.borderedProminent)
+                        .disabled(model.isBusy)
+                    Button("Link Site…", action: linkFolder)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(model.isBusy)
                 }
             } else {
                 ListDetail {
@@ -63,7 +70,7 @@ struct SitesPane: View {
                 set: { if !$0 { ui.unlinkCandidate = nil } }),
             presenting: ui.unlinkCandidate
         ) { site in
-            Button("Unlink", role: .destructive) { model.perform("unlink", site.name) }
+            Button("Unlink", role: .destructive) { model.perform("unlink", "--", site.name) }
         } message: { site in
             Text("Bird stops serving \(site.domain). The folder \(abbreviate(site.path)) is not touched.")
         }
@@ -74,7 +81,7 @@ struct SitesPane: View {
                 set: { if !$0 { ui.forgetCandidate = nil } }),
             presenting: ui.forgetCandidate
         ) { folder in
-            Button("Stop Serving", role: .destructive) { model.perform("forget", folder) }
+            Button("Stop Serving", role: .destructive) { model.perform("forget", "--", folder) }
         } message: { _ in
             Text("The projects in it are no longer sites. Nothing is deleted.")
         }
@@ -92,7 +99,7 @@ struct SitesPane: View {
                 ForEach(groups) { group in
                     header(group).paneLabel(first: group.id == groups.first?.id)
                     ForEach(group.sites) { site in
-                        SiteRow(site: site, shared: state.tunnel(site.name) != nil).paneRow().tag(site.id)
+                        SiteRow(site: site, tunnel: state.tunnel(site.name)).paneRow().tag(site.id)
                     }
                     if group.sites.isEmpty {
                         Text("No projects in this folder")
@@ -106,13 +113,17 @@ struct SitesPane: View {
             .paneList()
             .contextMenu(forSelectionType: Site.ID.self) { ids in
                 if let site = site(ids.first) {
+                    let exists = site.pathExists
                     Button("Open in Browser") { model.open(site.url) }
                     Button("Show in Finder") { model.reveal(site.path) }
+                        .disabled(!exists)
                     Button("Open in \(model.terminal.name)") { model.openInTerminal(site.path) }
+                        .disabled(!exists)
                     Button("Copy URL") { model.copy(site.url) }
                     if site.kind == "linked" {
                         Divider()
                         Button("Unlink…") { ui.unlinkCandidate = site }
+                            .disabled(model.isBusy)
                     }
                 }
             } primaryAction: { ids in
@@ -130,6 +141,7 @@ struct SitesPane: View {
                     Button("Show in Finder") { model.reveal(folder) }
                     Divider()
                     Button("Stop Serving Folder…") { ui.forgetCandidate = folder }
+                        .disabled(model.isBusy)
                 } label: {
                     Image(systemName: "ellipsis")
                 }
@@ -194,7 +206,7 @@ struct SitesPane: View {
             prompt: "Park",
             message: "Choose a folder of projects. Each project in it is served as <project>.\(state.tld)."
         ) {
-            model.perform("park", $0.path)
+            model.perform("park", "--", $0.path)
         }
     }
 
@@ -244,7 +256,7 @@ struct FilterField: View {
 
 private struct SiteRow: View {
     let site: Site
-    let shared: Bool
+    let tunnel: Tunnel?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -255,16 +267,24 @@ private struct SiteRow: View {
                     .truncationMode(.middle)
                 Text(abbreviate(site.path))
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(site.pathExists ? Color.secondary : Color.orange)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
             Spacer(minLength: 4)
-            if shared {
+            if !site.pathExists {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .help("Folder not found on disk")
+            }
+            if let tunnel {
                 Image(systemName: "globe")
                     .font(.system(size: 11))
-                    .foregroundStyle(Color.accentColor)
-                    .help("On the internet through a tunnel")
+                    .foregroundStyle(tunnel.ready == false ? Color.orange : Color.accentColor)
+                    .help(tunnel.ready == false
+                        ? "Waiting for Cloudflare tunnel address…"
+                        : "On the internet through a tunnel")
             }
             if site.secure {
                 Image(systemName: "lock.fill")
@@ -304,21 +324,23 @@ struct ShareRows: View {
     var body: some View {
         let tunnel = state.tunnel(name)
         let opening = model.opening.contains(name)
+        let closing = model.closing.contains(name)
+        let toggling = opening || closing
 
         SettingRow(
             title: "Share on the internet",
             caption: caption(tunnel)
         ) {
-            if opening { ProgressView().controlSize(.small) }
+            if toggling { ProgressView().controlSize(.small) }
             Toggle("Share on the internet", isOn: Binding(
-                get: { tunnel != nil || opening },
-                set: { if $0 { model.share(name) } else { model.perform("unshare", name) } }))
+                get: { (tunnel != nil || opening) && !closing },
+                set: { if $0 { model.share(name) } else { model.unshare(name) } }))
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .disabled(opening || !state.running)
+                .disabled(toggling || !state.running || model.isBusy)
         }
-        if tunnel?.ready == false {
+        if tunnel?.ready == false && !closing {
             // Opened too early, the address stays unknown to this computer
             // for a while; so it isn't shown before it works.
             HStack(spacing: 8) {
@@ -330,7 +352,7 @@ struct ShareRows: View {
             }
             .cardRow()
             .padding(.top, -8)
-        } else if let url = tunnel?.url {
+        } else if let url = tunnel?.url, !closing {
             HStack(spacing: 8) {
                 Text(url)
                     .font(.callout)
@@ -348,6 +370,9 @@ struct ShareRows: View {
     }
 
     private func caption(_ tunnel: Tunnel?) -> String {
+        if !state.running {
+            return "Start Bird to share this site on the internet."
+        }
         guard let tunnel else { return "At a random address, through a Cloudflare tunnel." }
         let who = tunnel.mail.isEmpty
             ? "Anyone with the address can use the site."
@@ -365,26 +390,38 @@ private struct SiteDetail: View {
     let site: Site
     let unlink: () -> Void
 
+    private var exists: Bool { site.pathExists }
+
     var body: some View {
         DetailPage(title: site.domain) {
-            Text(abbreviate(site.path))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
+            HStack(spacing: 8) {
+                Text(abbreviate(site.path))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                if !exists {
+                    Label("Folder not found", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                }
+            }
         } actions: {
             Button { model.open(site.url) } label: { Label("Open", systemImage: "safari") }
                 .buttonStyle(.borderedProminent)
                 .help("Open \(site.url)")
             Button { model.openInTerminal(site.path) } label: { Label("Terminal", systemImage: "terminal") }
-                .help("Open the folder in \(model.terminal.name)")
+                .disabled(!exists)
+                .help(exists ? "Open the folder in \(model.terminal.name)" : "Folder not found")
             Button { model.reveal(site.path) } label: { Label("Finder", systemImage: "folder") }
-                .help("Show the folder in Finder")
+                .disabled(!exists)
+                .help(exists ? "Show the folder in Finder" : "Folder not found")
             MoreMenu {
                 Button("Copy URL") { model.copy(site.url) }
                 Button("Copy Path") { model.copy(site.path) }
                 if site.kind == "linked" {
                     Divider()
                     Button("Unlink…", action: unlink)
+                        .disabled(model.isBusy)
                 }
             }
         } content: {
@@ -403,6 +440,7 @@ private struct SiteDetail: View {
                     }
                     .labelsHidden()
                     .fixedSize()
+                    .disabled(model.isBusy)
                 }
                 Divider()
                 ToggleRow(
@@ -410,7 +448,8 @@ private struct SiteDetail: View {
                     caption: "HTTPS always works. This also sends http:// there.",
                     isOn: Binding(
                         get: { site.secure },
-                        set: { model.perform($0 ? "secure" : "unsecure", site.name) }))
+                        set: { model.perform($0 ? "secure" : "unsecure", "--", site.name) }))
+                    .disabled(model.isBusy)
                 Divider()
                 ShareRows(model: model, state: state, name: site.name)
                 Divider()

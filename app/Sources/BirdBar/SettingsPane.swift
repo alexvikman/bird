@@ -1,16 +1,10 @@
 import AppKit
 import SwiftUI
 
-final class SettingsUI: ObservableObject {
-    @Published var mail = ""
-}
-
 /// Bird itself: how it starts, updates, where its files are, and about it.
 struct SettingsPane: View {
     @ObservedObject var model: BirdModel
     let state: BirdState
-
-    @StateObject private var ui = SettingsUI()
 
     static let repository = "https://github.com/alexvikman/bird"
 
@@ -55,18 +49,19 @@ struct SettingsPane: View {
                             title: "Only let in",
                             caption: "Email addresses that may use sites you share. They get a code by email. Empty lets in anyone with the address."
                         ) {
-                            // Saved with Return, so a half-typed address never is.
-                            TextField("Only let in", text: $ui.mail, prompt: Text("Anyone"))
+                            // Saved with Return or Save, so a half-typed address never is.
+                            TextField("Only let in", text: mailBinding, prompt: Text("Anyone"))
                                 .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 220)
+                                .disabled(model.isBusy)
                                 .onSubmit(saveMail)
-                            if ui.mail != savedMail {
+                                .onExitCommand { model.mailDraft = nil }
+                            if hasUnsavedMail {
                                 Button("Save", action: saveMail)
+                                    .disabled(model.isBusy)
                             }
                         }
-                        .onAppear { ui.mail = savedMail }
-                        .onChange(of: savedMail) { ui.mail = $0 }
                     }
                     Card(title: "Updates") {
                         UpdatesSection(model: model)
@@ -94,6 +89,20 @@ struct SettingsPane: View {
 
     private var savedMail: String { state.shareMail.joined(separator: ", ") }
 
+    private var currentMail: String { model.mailDraft ?? savedMail }
+
+    private var hasUnsavedMail: Bool {
+        currentMail.trimmingCharacters(in: .whitespaces) != savedMail
+    }
+
+    private var mailBinding: Binding<String> {
+        Binding(
+            get: { currentMail },
+            set: { next in
+                model.mailDraft = next == savedMail ? nil : next
+            })
+    }
+
     /// Says so when open tunnels let in others than the setting: they keep
     /// what they were opened with.
     private var sharedOtherwise: String? {
@@ -105,9 +114,15 @@ struct SettingsPane: View {
     }
 
     private func saveMail() {
-        let mail = ui.mail.trimmingCharacters(in: .whitespaces)
+        guard !model.isBusy else { return }
+        let mail = currentMail.trimmingCharacters(in: .whitespaces)
         // "--": what is typed is an address, never an option.
-        model.perform("share:mail", "--", mail.isEmpty ? "off" : mail)
+        Task {
+            let result = await model.performAsync(["share:mail", "--", mail.isEmpty ? "off" : mail])
+            if result.status == 0 {
+                model.mailDraft = nil
+            }
+        }
     }
 
     /// "0.4.6"; the app's own version too if it differs from bird's.
@@ -151,11 +166,12 @@ private struct UpdatesSection: View {
         HStack(alignment: .center, spacing: 8) {
             status
             Spacer()
-            if model.update?.available == true {
+            if model.updating {
+                Button("Show Progress…") { model.showUpdateProgress() }
+            } else if model.update?.available == true {
                 // Through the same dialog as the menu: notes, then Install / Later / Skip.
-                Button(model.updating ? "Updating…" : "Update…") { model.presentUpdate() }
+                Button("Update…") { model.presentUpdate() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.updating)
             }
             Button("Check Now") { model.checkForUpdatesInteractively() }
                 .disabled(model.checkingForUpdate || model.updating)

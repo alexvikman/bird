@@ -2,10 +2,18 @@ import SwiftUI
 
 /// One check of `bird doctor --json`.
 struct DoctorCheck: Decodable {
-    enum Outcome: String, Decodable { case ok, warning, problem }
+    enum Outcome: String, Decodable, Equatable {
+        case ok, warning, problem
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            // Fall back to warning if a newer `bird` CLI adds an outcome.
+            self = Outcome(rawValue: raw) ?? .warning
+        }
+    }
 
     /// What Bird can do about it here.
-    enum Fix: String, Decodable {
+    enum Fix: String, Decodable, Equatable {
         case addToPath = "add-to-path", php, start, restart, install
     }
 
@@ -13,6 +21,24 @@ struct DoctorCheck: Decodable {
     private let title: String
     private let advice: String?
     let fix: Fix?
+
+    private enum CodingKeys: String, CodingKey {
+        case outcome, title, advice, fix
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        outcome = try c.decode(Outcome.self, forKey: .outcome)
+        title = try c.decode(String.self, forKey: .title)
+        advice = try c.decodeIfPresent(String.self, forKey: .advice)
+        // Ignore unknown fix actions from a newer `bird` CLI instead of
+        // failing to decode the entire check list.
+        if let rawFix = try c.decodeIfPresent(String.self, forKey: .fix) {
+            fix = Fix(rawValue: rawFix)
+        } else {
+            fix = nil
+        }
+    }
 
     /// `php` at the start is a command: it keeps its small letter.
     var heading: String {
@@ -44,7 +70,7 @@ struct DoctorPane: View {
                                     Button("Start…") { model.startService() }
                                 }
                             }
-                            .disabled(model.busy)
+                            .disabled(model.isBusy)
                         }
                         Divider()
                         SettingRow(title: "Log", caption: abbreviate(state.log)) {
@@ -59,6 +85,12 @@ struct DoctorPane: View {
                                 DoctorRow(model: model, check: sorted[i])
                             }
                         }
+                    } else if model.loadingDoctor {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Running checks…")
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .frame(maxWidth: Metrics.content, alignment: .leading)
@@ -67,10 +99,6 @@ struct DoctorPane: View {
             }
         }
         .task(id: state.running) { await model.runDoctor() }
-        // Back from the terminal, where a repair may have run.
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await model.runDoctor() }
-        }
         .confirmationDialog(
             "Put Bird first in PATH?", isPresented: $model.confirmingPath
         ) {
@@ -136,7 +164,7 @@ private struct DoctorRow: View {
             .textSelection(.enabled)
             if let fix = check.fix {
                 Spacer(minLength: 12)
-                button(fix).disabled(model.busy)
+                button(fix).disabled(model.isBusy)
             }
         }
         .cardRow()

@@ -15,7 +15,11 @@ struct MainWindow: View {
                 content.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if let error = model.error {
                     Divider()
-                    ErrorBanner(error: error) { model.error = nil }
+                    ErrorBanner(
+                        error: error,
+                        copy: { model.copy(error) },
+                        openLog: model.state != nil ? { model.openLog() } : nil,
+                        dismiss: { model.error = nil })
                 }
             }
         }
@@ -28,12 +32,20 @@ struct MainWindow: View {
             await model.refresh()
             await model.runDoctor()
         }
+        // Back from the terminal, Finder, or the installer: pick up any changes.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task {
+                await model.refresh()
+                if model.pane == .doctor {
+                    await model.runDoctor()
+                }
+            }
+        }
         .onAppear {
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
+            model.setMainWindowOpen(true)
         }
         .onDisappear {
-            NSApp.setActivationPolicy(.accessory)
+            model.setMainWindowOpen(false)
         }
     }
 
@@ -55,23 +67,64 @@ struct MainWindow: View {
     }
 }
 
+private final class ErrorBannerUI: ObservableObject {
+    @Published var expanded = false
+}
+
 /// The last command's error, until it is dismissed.
 private struct ErrorBanner: View {
     let error: String
+    let copy: () -> Void
+    let openLog: (() -> Void)?
     let dismiss: () -> Void
+    @StateObject private var ui = ErrorBannerUI()
+
+    private var isLong: Bool {
+        error.count > 220 || error.filter { $0 == "\n" }.count >= 4
+    }
 
     var body: some View {
-        HStack(alignment: .top) {
-            // Not ErrorText: its fixed height is measured at the narrowest
-            // width too, where the text wraps word by word, and that height
-            // became the least the window's content could be: taller than the
-            // window, which pushed the sidebar and the pane out of place.
-            Text(error)
-                .font(.caption)
-                .foregroundStyle(.red)
-                .textSelection(.enabled)
-                .lineLimit(6)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                if ui.expanded {
+                    ScrollView {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 180)
+                } else {
+                    // Not ErrorText: its fixed height is measured at the narrowest
+                    // width too, where the text wraps word by word, and that height
+                    // became the least the window's content could be: taller than the
+                    // window, which pushed the sidebar and the pane out of place.
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .lineLimit(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(spacing: 12) {
+                    if isLong {
+                        Button(ui.expanded ? "Show Less" : "Show Full Error") {
+                            ui.expanded.toggle()
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+                    Button("Copy Error", action: copy)
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    if let openLog {
+                        Button("Open Log", action: openLog)
+                            .buttonStyle(.link)
+                            .font(.caption)
+                    }
+                }
+            }
             Button(action: dismiss) {
                 Image(systemName: "xmark.circle.fill")
             }
@@ -81,5 +134,6 @@ private struct ErrorBanner: View {
         .padding(.vertical, 10)
         .padding(.horizontal, 16)
         .background(Color.red.opacity(0.08))
+        .onChange(of: error) { _ in ui.expanded = false }
     }
 }

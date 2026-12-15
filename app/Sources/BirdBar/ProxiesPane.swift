@@ -1,11 +1,12 @@
 import SwiftUI
 
 final class ProxiesUI: ObservableObject {
-    @Published var selected: Proxy.ID?
     @Published var removeCandidate: Proxy?
     @Published var adding = false
     @Published var name = ""
     @Published var upstream = "http://127.0.0.1:"
+    @Published var sheetError: String?
+    @Published var submitting = false
 }
 
 struct ProxiesPane: View {
@@ -14,7 +15,7 @@ struct ProxiesPane: View {
     @StateObject private var ui = ProxiesUI()
 
     private var selected: Proxy? {
-        state.proxies.first { $0.id == ui.selected } ?? state.proxies.first
+        state.proxies.first { $0.id == model.selectedProxy } ?? state.proxies.first
     }
 
     var body: some View {
@@ -24,7 +25,8 @@ struct ProxiesPane: View {
                 HeaderAction(
                     title: "Add Proxy…", icon: "plus",
                     help: "Serve a .\(state.tld) domain from another server",
-                    run: { ui.adding = true }),
+                    disabled: model.isBusy,
+                    run: openAddSheet),
             ],
             refresh: model.refresh
         ) {
@@ -33,7 +35,8 @@ struct ProxiesPane: View {
                     icon: Pane.proxies.icon, title: "No proxies",
                     text: "Give another local server, such as Vite or a container, a .\(state.tld) domain with HTTPS and WebSockets."
                 ) {
-                    Button("Add Proxy…") { ui.adding = true }
+                    Button("Add Proxy…", action: openAddSheet)
+                        .disabled(model.isBusy)
                 }
             } else {
                 ListDetail {
@@ -51,14 +54,19 @@ struct ProxiesPane: View {
                 set: { if !$0 { ui.removeCandidate = nil } }),
             presenting: ui.removeCandidate
         ) { proxy in
-            Button("Remove", role: .destructive) { model.perform("unproxy", proxy.name) }
+            Button("Remove", role: .destructive) { model.perform("unproxy", "--", proxy.name) }
         } message: { proxy in
             Text("\(proxy.domain) no longer leads to \(proxy.upstream).")
         }
     }
 
+    private func openAddSheet() {
+        ui.sheetError = nil
+        ui.adding = true
+    }
+
     private var list: some View {
-        List(selection: Binding(get: { selected?.id }, set: { if let id = $0 { ui.selected = id } })) {
+        List(selection: Binding(get: { selected?.id }, set: { if let id = $0 { model.selectedProxy = id } })) {
             ForEach(state.proxies) { proxy in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(proxy.domain).fontWeight(.medium)
@@ -78,6 +86,7 @@ struct ProxiesPane: View {
                 Button("Copy URL") { model.copy(proxy.url) }
                 Divider()
                 Button("Remove…") { ui.removeCandidate = proxy }
+                    .disabled(model.isBusy)
             }
         } primaryAction: { ids in
             state.proxies.filter { ids.contains($0.id) }.forEach { model.open($0.url) }
@@ -95,6 +104,7 @@ struct ProxiesPane: View {
                 Button("Copy URL") { model.copy(proxy.url) }
                 Divider()
                 Button("Remove…") { ui.removeCandidate = proxy }
+                    .disabled(model.isBusy)
             }
         } content: {
             Card {
@@ -103,11 +113,20 @@ struct ProxiesPane: View {
                     caption: "HTTPS always works. This also sends http:// there.",
                     isOn: Binding(
                         get: { proxy.secure },
-                        set: { model.perform($0 ? "secure" : "unsecure", proxy.name) }))
+                        set: { model.perform($0 ? "secure" : "unsecure", "--", proxy.name) }))
+                    .disabled(model.isBusy)
                 Divider()
                 ShareRows(model: model, state: state, name: proxy.name)
             }
         }
+    }
+
+    private var trimmedName: String {
+        ui.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedUpstream: String {
+        ui.upstream.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var addSheet: some View {
@@ -115,26 +134,59 @@ struct ProxiesPane: View {
             Text("Add Proxy").font(.headline)
             Form {
                 TextField("Name", text: $ui.name, prompt: Text("vite"))
+                    .onChange(of: ui.name) { _ in ui.sheetError = nil }
                 TextField("Server", text: $ui.upstream, prompt: Text("http://127.0.0.1:5173"))
+                    .onChange(of: ui.upstream) { _ in ui.sheetError = nil }
             }
-            Text(ui.name.isEmpty ? " " : "https://\(ui.name).\(state.tld) → \(ui.upstream)")
+            .disabled(ui.submitting)
+            let slug = Validation.slugify(trimmedName)
+            Text(slug.isEmpty ? " " : "https://\(slug).\(state.tld) → \(trimmedUpstream)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            HStack {
-                Spacer()
-                Button("Cancel") { ui.adding = false }
-                    .keyboardShortcut(.cancelAction)
-                Button("Add") {
-                    model.perform("proxy", ui.name, ui.upstream)
-                    ui.selected = ui.name
-                    ui.adding = false
-                    ui.name = ""
+            if let err = ui.sheetError {
+                ErrorText(error: err)
+            }
+            HStack(spacing: 8) {
+                if ui.submitting {
+                    ProgressView().controlSize(.small)
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(ui.name.isEmpty || ui.upstream.isEmpty)
+                Spacer()
+                Button("Cancel") {
+                    ui.sheetError = nil
+                    ui.adding = false
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(ui.submitting)
+                Button("Add", action: submitProxy)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(ui.submitting || trimmedName.isEmpty || trimmedUpstream.isEmpty)
             }
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 440)
+    }
+
+    private func submitProxy() {
+        if let validationError = Validation.proxy(name: ui.name, upstream: ui.upstream) {
+            ui.sheetError = validationError
+            return
+        }
+        let name = trimmedName
+        let upstream = trimmedUpstream
+        ui.submitting = true
+        ui.sheetError = nil
+        Task {
+            let result = await model.performAsync(["proxy", "--", name, upstream], reportError: false)
+            ui.submitting = false
+            if result.status == 0 {
+                model.selectedProxy = Validation.slugify(name)
+                ui.name = ""
+                ui.upstream = "http://127.0.0.1:"
+                ui.sheetError = nil
+                ui.adding = false
+            } else {
+                ui.sheetError = BirdModel.commandErrorMessage(result, args: ["proxy", name, upstream])
+            }
+        }
     }
 }

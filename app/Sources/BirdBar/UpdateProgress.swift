@@ -13,46 +13,92 @@ enum UpdateOutcome: Equatable {
 /// The steps of `bird self-update`, read from what it writes to update.log:
 /// each part writes its line when it is done. It downloads and installs the
 /// bird command and Bird.app one after the other, shown as one step.
-struct UpdateStep: Identifiable {
-    enum Status { case done, active, pending }
+struct UpdateStep: Identifiable, Equatable {
+    enum Status: Equatable { case done, active, warning, failed, pending }
     let id: Int
     let title: String
     let status: Status
 
-    /// The lines that mark each part done, in order.
+    /// The lines that mark progress through the update.
     private static let marks: [(String) -> Bool] = [
         { $0.hasSuffix("release signature verified") },
         { $0.hasPrefix("↓ bird ") },
         { $0.hasPrefix("✓ bird ") },
         { $0.hasPrefix("↓ Bird.app") },
-        { $0.hasPrefix("✓ updated ") },
+        { $0.hasPrefix("✓ updated ") || $0.hasPrefix("! could not update Bird.app") || $0.hasPrefix("✓ restarting the bird daemon") },
     ]
 
-    private static func done(_ log: String) -> [Bool] {
-        let lines = log.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-        return marks.map { mark in lines.contains(where: mark) }
+    private static func trimmedLines(_ log: String) -> [String] {
+        log.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    static func steps(log: String, version: String) -> [UpdateStep] {
-        let done = done(log)
-        // Each step is done when the last of its parts is.
-        let visible: [(String, Int)] = [
-            ("Checking the release signature", 0),
-            ("Downloading and installing Bird \(version)", 3),
-            ("Restarting Bird", 4),
+    static func steps(log: String, version: String, outcome: UpdateOutcome? = nil) -> [UpdateStep] {
+        let lines = trimmedLines(log)
+        let verified = lines.contains { $0.hasSuffix("release signature verified") }
+        let birdInstalled = lines.contains { $0.hasPrefix("✓ bird ") }
+        let appUpdated = lines.contains { $0.hasPrefix("✓ updated ") }
+        let appWarned = lines.contains { $0.hasPrefix("! could not update Bird.app") }
+        let daemonRestarted = lines.contains { $0.hasPrefix("✓ restarting the bird daemon") }
+        let daemonWarned = lines.contains { $0.hasPrefix("! restart ") }
+
+        let installDone = birdInstalled && (appUpdated || appWarned || daemonRestarted || daemonWarned || outcome.isFinished)
+        let restartDone = daemonRestarted || daemonWarned || outcome.isFinished
+
+        let titles = [
+            "Checking the release signature",
+            "Downloading and installing Bird \(version)",
+            "Restarting Bird",
         ]
-        let active = visible.firstIndex { !done[$0.1] }
-        return visible.enumerated().map { i, step in
-            UpdateStep(
-                id: i, title: step.0,
-                status: done[step.1] ? .done : (i == active ? .active : .pending))
+        let completed = [verified, installDone, restartDone]
+        let warnings = [false, appWarned, daemonWarned]
+
+        switch outcome {
+        case nil:
+            let active = completed.firstIndex(of: false)
+            return titles.indices.map { i in
+                let status: Status
+                if completed[i] {
+                    status = warnings[i] ? .warning : .done
+                } else if i == active {
+                    status = .active
+                } else {
+                    status = .pending
+                }
+                return UpdateStep(id: i, title: titles[i], status: status)
+            }
+        case .failed:
+            let failedIndex = completed.firstIndex(of: false)
+            return titles.indices.map { i in
+                let status: Status
+                if completed[i] {
+                    status = warnings[i] ? .warning : .done
+                } else if i == failedIndex {
+                    status = .failed
+                } else {
+                    status = .pending
+                }
+                return UpdateStep(id: i, title: titles[i], status: status)
+            }
+        case .finished:
+            return titles.indices.map { i in
+                let status: Status = warnings[i] ? .warning : .done
+                return UpdateStep(id: i, title: titles[i], status: status)
+            }
         }
     }
 
     /// 0…1 over all the parts, so the bar moves through the long middle step.
     static func progress(log: String) -> Double {
-        let done = done(log).filter { $0 }.count
+        let lines = trimmedLines(log)
+        let done = marks.filter { mark in lines.contains(where: mark) }.count
         return min(1, (Double(done) + 0.5) / Double(marks.count))
+    }
+}
+
+private extension Optional where Wrapped == UpdateOutcome {
+    var isFinished: Bool {
+        if case .finished = self { return true }
+        return false
     }
 }
 
@@ -66,7 +112,7 @@ struct UpdateProgressView: View {
     var close: () -> Void = {}
 
     var body: some View {
-        let steps = UpdateStep.steps(log: log, version: version)
+        let steps = UpdateStep.steps(log: log, version: version, outcome: outcome)
         HStack(alignment: .top, spacing: 16) {
             Image(nsImage: NSApp.applicationIconImage)
                 .resizable()
@@ -107,9 +153,11 @@ struct UpdateProgressView: View {
         switch status {
         case .done:
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-        case .active where outcome == nil:
-            ProgressView().controlSize(.small)
+        case .warning:
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
         case .active:
+            ProgressView().controlSize(.small)
+        case .failed:
             Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
         case .pending:
             Image(systemName: "circle").foregroundStyle(.tertiary)
@@ -124,20 +172,33 @@ struct UpdateProgressView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         case .failed(let message):
-            Text(message)
-                .font(.callout)
-                .foregroundStyle(.red)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            outcomeMessage(message, color: .red)
             buttons
         case .finished(let warnings):
-            ForEach(warnings, id: \.self) { warning in
-                Text(warning)
-                    .font(.callout)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+            if !warnings.isEmpty {
+                outcomeMessage(warnings.joined(separator: "\n"), color: .orange)
             }
             buttons
+        }
+    }
+
+    @ViewBuilder
+    private func outcomeMessage(_ text: String, color: Color) -> some View {
+        if text.count > 180 || text.filter({ $0 == "\n" }).count >= 4 {
+            ScrollView {
+                Text(text)
+                    .font(.callout)
+                    .foregroundStyle(color)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 140)
+        } else {
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(color)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
