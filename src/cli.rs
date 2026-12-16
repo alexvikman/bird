@@ -116,17 +116,21 @@ enum Command {
     /// Open a site in the browser
     Open { name: Option<String> },
     /// Put a site on the internet through a Cloudflare tunnel and print its
-    /// public address (needs cloudflared, but no account)
+    /// public address (needs cloudflared; no account for quick tunnels, or
+    /// `bird share:login` for instant tunnels on your own domain)
     #[command(visible_alias = "tunnel")]
     Share {
         name: Option<String>,
         /// Only let in this email address (or *@example.com), with a code
-        /// Cloudflare sends there; can be repeated
+        /// Cloudflare sends there; can be repeated (uses a quick tunnel)
         #[arg(long, value_name = "ADDRESS")]
         mail: Vec<String>,
         /// Let anyone in, whatever `bird share:mail` says
         #[arg(long, conflicts_with = "mail")]
         public: bool,
+        /// Use a temporary trycloudflare.com quick tunnel even when logged in
+        #[arg(long)]
+        quick: bool,
         /// Don't wait until the address works
         #[arg(long)]
         no_wait: bool,
@@ -138,6 +142,18 @@ enum Command {
         #[arg(value_name = "ADDRESS")]
         addresses: Vec<String>,
     },
+    /// Log in to Cloudflare to share sites instantly on your own domain (`*.<domain>`)
+    #[command(name = "share:login")]
+    ShareLogin {
+        /// A domain in your Cloudflare account (e.g. example.com); omit to show current login
+        domain: Option<String>,
+        /// Overwrite an existing `*.<domain>` DNS record if one already exists
+        #[arg(long)]
+        overwrite_dns: bool,
+    },
+    /// Delete Bird's named Cloudflare tunnel and remove its local credentials
+    #[command(name = "share:logout")]
+    ShareLogout,
     /// Take a shared site off the internet
     Unshare {
         name: Option<String>,
@@ -270,6 +286,11 @@ enum Command {
         #[arg(long)]
         install_php: bool,
     },
+    /// Install, inspect or remove Bird's optional coding-agent skill
+    Skill {
+        #[command(subcommand)]
+        action: Option<SkillAction>,
+    },
 
     /// Run the server in the foreground (used by launchd)
     Daemon {
@@ -307,11 +328,32 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Install Bird's coding-agent skill (links ~/.agents/skills/bird, and ~/.claude/skills/bird if ~/.claude exists)
+    Install {
+        /// Install a plain copy into PATH/bird/SKILL.md instead of linking globally
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+    /// Remove Bird's coding-agent skill
+    Remove {
+        /// Remove PATH/bird/SKILL.md instead of the global install
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+    /// Print the bundled SKILL.md to stdout
+    Print,
+    #[command(hide = true)]
+    Refresh,
+}
+
 pub fn main() -> Result<()> {
     let cli = Cli::parse();
     // Bring ~/.bird up to date with this version before doing anything else.
     // Not for commands that run as root, the daemon (it migrates on start),
-    // install (it migrates once ~/.bird exists) or migrate itself.
+    // install (it migrates once ~/.bird exists), migrate itself, or `skill`
+    // (which never touches config.toml and may print SKILL.md to stdout).
     let migrates_itself = matches!(
         cli.command,
         Command::Daemon { .. }
@@ -320,6 +362,7 @@ pub fn main() -> Result<()> {
             | Command::Install { .. }
             | Command::Uninstall { .. }
             | Command::Migrate { .. }
+            | Command::Skill { .. }
     );
     // A failed migration is reported, not fatal: stop, doctor, state and
     // self-update (the way to a release that fixes it) must keep working.
@@ -386,9 +429,15 @@ pub fn main() -> Result<()> {
             name,
             mail,
             public,
+            quick,
             no_wait,
-        } => share(name, &mail, public, !no_wait),
+        } => share(name, &mail, public, quick, !no_wait),
         Command::ShareMail { addresses } => share_mail(&addresses),
+        Command::ShareLogin {
+            domain,
+            overwrite_dns,
+        } => share_login(domain, overwrite_dns),
+        Command::ShareLogout => share_logout(),
         Command::Unshare { name, all } => unshare(name, all),
 
         Command::Use { version } => use_version(&version),
@@ -431,6 +480,21 @@ pub fn main() -> Result<()> {
             debug_assert_eq!(from, "herd");
             herd::import(install_php)
         }
+        Command::Skill { action } => match action {
+            None => crate::skill::status(),
+            Some(SkillAction::Install { dir }) => crate::skill::install(dir),
+            Some(SkillAction::Remove { dir }) => crate::skill::remove(dir),
+            Some(SkillAction::Print) => {
+                crate::skill::print();
+                Ok(())
+            }
+            Some(SkillAction::Refresh) => {
+                if crate::skill::refresh_if_installed()? {
+                    ui::ok("updated coding-agent skill");
+                }
+                Ok(())
+            }
+        },
 
         Command::Daemon {
             http_port,
@@ -807,6 +871,7 @@ fn state(available: bool) -> Result<()> {
         "php_available": php_available,
         "php_available_error": available_error,
         "share_mail": cfg.share_mail,
+        "share_domain": cfg.share_domain,
         "paths": cfg.paths,
         "sites": sites,
         "proxies": proxies,
@@ -964,7 +1029,13 @@ fn mail_rules(values: &[String]) -> Result<Vec<String>> {
     Ok(rules)
 }
 
-fn share(name: Option<String>, mail: &[String], public: bool, wait: bool) -> Result<()> {
+fn share(
+    name: Option<String>,
+    mail: &[String],
+    public: bool,
+    quick: bool,
+    wait: bool,
+) -> Result<()> {
     let cfg = Config::load()?;
     let name = target_site_or_proxy(&cfg, name)?;
     let domain = cfg.domain(&name);
@@ -978,6 +1049,14 @@ fn share(name: Option<String>, mail: &[String], public: bool, wait: bool) -> Res
     } else {
         Vec::new()
     };
+    if let Some(share_domain) = &cfg.share_domain
+        && !quick
+        && !mail.is_empty()
+    {
+        ui::warn(format!(
+            "using a quick tunnel because --mail only works on trycloudflare.com; pass --public to share on *.{share_domain}"
+        ));
+    }
     if ui::is_tty() {
         eprintln!(
             "{}",
@@ -986,7 +1065,13 @@ fn share(name: Option<String>, mail: &[String], public: bool, wait: bool) -> Res
     }
     let reply = control::send_and_wait(
         // Asked for by name: a tunnel that lets others in makes way.
-        json!({"cmd": "share", "site": name, "mail": mail, "replace": public || explicit}),
+        json!({
+            "cmd": "share",
+            "site": name,
+            "mail": mail,
+            "replace": public || explicit || quick,
+            "quick": quick,
+        }),
         crate::tunnel::REPLY_TIMEOUT,
     )?;
     let url = reply["url"]
@@ -1012,6 +1097,94 @@ fn share(name: Option<String>, mail: &[String], public: bool, wait: bool) -> Res
         ui::warn(
             "Vite's dev server is running, and only this computer can reach it: elsewhere the \
              pages have no CSS or JavaScript. Stop it and run `npm run build`",
+        );
+    }
+    Ok(())
+}
+
+fn share_login(domain: Option<String>, overwrite_dns: bool) -> Result<()> {
+    let mut cfg = Config::load()?;
+    let Some(raw_domain) = domain else {
+        match (&cfg.share_domain, &cfg.share_tunnel) {
+            (Some(d), Some(id)) if paths().tunnel_credentials().is_file() => {
+                ui::ok(format!("logged in to Cloudflare for *.{d} (tunnel {id})"));
+                println!(
+                    "  {}",
+                    dim("`bird share` uses https://<site>.<domain>; `bird share:logout` removes it")
+                );
+            }
+            (Some(d), _) => {
+                ui::warn(format!(
+                    "share_domain is set to {d}, but credentials are missing; run `bird share:logout` then `bird share:login {d}`"
+                ));
+            }
+            _ => {
+                println!("Not logged in to Cloudflare (using temporary trycloudflare.com quick tunnels).");
+                println!(
+                    "Run {} with a domain in your Cloudflare account for instant tunnels.",
+                    bold("bird share:login example.com")
+                );
+            }
+        }
+        return Ok(());
+    };
+    if let Some(existing) = &cfg.share_domain {
+        bail!("already logged in for *.{existing}; run `bird share:logout` first");
+    }
+    let (domain, tunnel_id) = crate::tunnel::login(&raw_domain, overwrite_dns)?;
+    cfg.share_domain = Some(domain.clone());
+    cfg.share_tunnel = Some(tunnel_id.clone());
+    cfg.save()?;
+    let _ = control::send(json!({"cmd": "reload"}));
+    ui::ok(format!(
+        "logged in to Cloudflare for *.{domain} (tunnel {tunnel_id})"
+    ));
+    println!(
+        "  {}",
+        dim(&format!(
+            "`bird share` now serves sites at https://<site>.{domain} (use `--quick` for trycloudflare.com)"
+        ))
+    );
+    if domain.matches('.').count() >= 2 {
+        ui::warn(format!(
+            "*.{domain} is a multi-level wildcard: Cloudflare's free Universal SSL only covers one level (e.g. *.example.com); deeper wildcards need Cloudflare Advanced Certificate Manager"
+        ));
+    }
+    Ok(())
+}
+
+fn share_logout() -> Result<()> {
+    let mut cfg = Config::load()?;
+    if cfg.share_domain.is_none()
+        && cfg.share_tunnel.is_none()
+        && !paths().tunnel_dir().exists()
+    {
+        ui::warn("not logged in to Cloudflare");
+        return Ok(());
+    }
+    if let Ok(reply) = control::send_and_wait(
+        json!({"cmd": "unshare", "named": true}),
+        crate::tunnel::REPLY_TIMEOUT,
+    ) {
+        let stopped = reply["stopped"].as_array().cloned().unwrap_or_default();
+        for site in stopped.iter().filter_map(|s| s.as_str()) {
+            ui::ok(format!("{} is no longer shared", cfg.domain(site)));
+        }
+    }
+    let old_domain = cfg.share_domain.take();
+    let old_tunnel = cfg.share_tunnel.take();
+    if let Some(warning) = crate::tunnel::logout(old_tunnel.as_deref())? {
+        ui::warn(warning);
+    }
+    cfg.save()?;
+    let _ = control::send(json!({"cmd": "reload"}));
+    ui::ok("logged out of Cloudflare");
+    if let Some(d) = old_domain {
+        println!(
+            "  {}",
+            dim(&format!(
+                "the *.{d} CNAME in Cloudflare DNS now points nowhere and can be deleted if you want"
+            ))
         );
     }
     Ok(())

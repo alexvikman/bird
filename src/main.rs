@@ -20,6 +20,7 @@ mod shell;
 mod shim;
 mod signing;
 mod sites;
+mod skill;
 mod sys;
 mod tls;
 mod tunnel;

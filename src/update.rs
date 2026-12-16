@@ -285,6 +285,16 @@ pub fn self_update(check_only: bool) -> Result<()> {
         ui::warn("the new bird could not migrate ~/.bird; run `bird migrate` to see why");
     }
 
+    // If the user opted into Bird's coding-agent skill, keep it up to date
+    // with the new binary's embedded copy.
+    if Command::new(&binary)
+        .args(["skill", "refresh"])
+        .status()
+        .is_err()
+    {
+        ui::warn("could not refresh coding-agent skill; run `bird skill install` if needed");
+    }
+
     // Bird.app, if it is installed.
     if let Some(app) = installed_app().filter(|_| cfg!(target_os = "macos")) {
         let arch = TARGET.split('-').next().unwrap_or("aarch64");

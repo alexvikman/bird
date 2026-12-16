@@ -9,6 +9,8 @@
 //!   php/8.4/           bin/php, bin/php-fpm, php.ini, conf.d/, VERSION
 //!   ca/                local certificate authority (ca.pem, ca-key.pem)
 //!   valet/             Certificates/<domain>.crt|.key in Valet's layout (~/.config/valet links here)
+//!   skill/             optional coding-agent SKILL.md (`bird skill install`)
+//!   tunnel/            optional Cloudflare named tunnel credentials (`bird share:login`)
 //!   run/               sockets and pid files
 //!   log/               daemon and php-fpm logs
 //! ```
@@ -107,6 +109,24 @@ impl Paths {
     /// A Valet-style config directory for laravel-vite-plugin (see `certs`).
     pub fn valet_dir(&self) -> PathBuf {
         self.home.join("valet")
+    }
+
+    /// Optional coding-agent skill directory (`bird skill install`).
+    pub fn skill_dir(&self) -> PathBuf {
+        self.home.join("skill")
+    }
+
+    /// Optional Cloudflare named tunnel credentials (`bird share:login`).
+    pub fn tunnel_dir(&self) -> PathBuf {
+        self.home.join("tunnel")
+    }
+
+    pub fn tunnel_cert(&self) -> PathBuf {
+        self.tunnel_dir().join("cert.pem")
+    }
+
+    pub fn tunnel_credentials(&self) -> PathBuf {
+        self.tunnel_dir().join("credentials.json")
     }
 
     /// Sockets and pid files. Unix socket paths are limited to 104 bytes on

@@ -117,6 +117,11 @@ pub fn install(user_only: bool, php_version: Option<String>) -> Result<()> {
     }
     shim::refresh()?;
     crate::cli::sync_certificates(&cfg);
+    match crate::skill::refresh_if_installed() {
+        Ok(true) => ui::ok("updated coding-agent skill"),
+        Ok(false) => {}
+        Err(e) => ui::warn(format!("could not update coding-agent skill: {e:#}")),
+    }
     if !p.composer_phar().exists() {
         match shim::install_composer() {
             Ok(()) => ui::ok("installed Composer"),
@@ -529,6 +534,14 @@ pub fn uninstall(purge: bool) -> Result<()> {
             "could not remove {}: {e}",
             crate::certs::valet_link().display()
         )),
+    }
+    match crate::skill::remove_links() {
+        Ok(removed) => {
+            for link in removed {
+                ui::ok(format!("removed {}", link.display()));
+            }
+        }
+        Err(e) => ui::warn(format!("could not remove coding-agent skill links: {e:#}")),
     }
     if purge {
         if paths().home.join("config.toml").exists() || paths().php_root().exists() {

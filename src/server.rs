@@ -162,7 +162,19 @@ async fn respond(
     Ok(response)
 }
 
-fn request_host<B>(req: &Request<B>) -> Option<String> {
+/// Plain 404 for requests arriving through a named tunnel for a hostname that
+/// is not currently shared.
+pub fn not_found_shared() -> Response<ResponseBody> {
+    let mut reply = Response::new(full(Bytes::from_static(b"Not found\n")));
+    *reply.status_mut() = StatusCode::NOT_FOUND;
+    reply.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    reply
+}
+
+pub(crate) fn request_host<B>(req: &Request<B>) -> Option<String> {
     req.headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())

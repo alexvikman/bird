@@ -118,6 +118,16 @@ so it needs `cloudflared` (`brew install cloudflared`) but no account.
   `myapp.test`. Leave those unset while sharing.
 - Proxies can be shared too, WebSockets included. Quick tunnels are for
   testing: Cloudflare allows 200 requests at a time and no server-sent events.
+- **Instant tunnels on your own Cloudflare domain (optional):** if you have a
+  domain in a Cloudflare account, run `bird share:login example.com`. It logs
+  in through `cloudflared` (isolated from `~/.cloudflared`), creates a named
+  tunnel and routes `*.example.com` to it automatically—no dashboard steps.
+  After that, `bird share` serves sites at `https://<site>.example.com` in
+  seconds, without quick-tunnel DNS waits or rate limits (and unshared
+  subdomains return 404). Free Cloudflare Universal SSL covers one level
+  (`*.example.com`). Use `bird share --quick` (or `--mail …`, which only works
+  on quick tunnels) to use `trycloudflare.com`, and `bird share:logout` to
+  delete the tunnel and local credentials.
 
 ### Vite over HTTPS
 
@@ -143,6 +153,18 @@ the TLD) works too: Bird writes a `config.json` with the TLD next to them.
   `~/.bird/valet/Certificates` if you want to point Vite at them yourself.
 - `bird uninstall` removes the `~/.config/valet` link.
 
+### Coding-agent skill
+
+`bird skill install` (opt-in) installs [skills/bird/SKILL.md](skills/bird/SKILL.md)
+so coding agents know Bird is available for `*.test` sites, PHP versions, PCOV
+coverage, `bird profile --json`, logs and tunnels. It writes
+`~/.bird/skill/SKILL.md` and links `~/.agents/skills/bird` (plus
+`~/.claude/skills/bird` when `~/.claude` exists), leaving any existing non-Bird
+skill alone. Once installed, `bird self-update` keeps it up to date; `bird skill
+remove` and `bird uninstall` clean up the links. Use `--dir PATH` for a plain
+copy (for example inside a repository), `bird skill print` to inspect the file,
+or `npx skills add alexvikman/bird`.
+
 ## Commands
 
 ```
@@ -153,8 +175,9 @@ bird park [PATH] | forget [PATH] | paths
 bird link [NAME] [--secure] [--isolate 8.3] | unlink [NAME] | sites
 bird secure [NAME] | unsecure [NAME]          # redirect HTTP → HTTPS
 bird proxy NAME http://127.0.0.1:5173 | unproxy NAME
-bird share [NAME] [--mail ADDRESS|--public] | unshare [NAME|--all]   # a public address through a Cloudflare tunnel
+bird share [NAME] [--mail ADDRESS|--public|--quick] | unshare [NAME|--all]   # a public address through a Cloudflare tunnel
 bird share:mail [ADDRESS…|off]                 # who gets into shared sites (default: anyone)
+bird share:login [DOMAIN] [--overwrite-dns] | share:logout   # optional Cloudflare login for instant *.DOMAIN tunnels
 bird use 8.4 | isolate 8.3 [--site NAME] | unisolate | which-php
 bird php:install 8.3 8.4 | php:list [--available] | php:update | php:remove 8.3
 bird php:limits [--memory MB|-1] [--upload MB] [--php 8.3]   # memory_limit, upload size
@@ -166,6 +189,7 @@ bird profile [URL|/PATH] [-H HEADER] [--last] [--top N] [--json]   # what takes 
 bird ini [VERSION] [--edit] | logs [bird|8.4] [-f] | tld [NAME] | open [NAME]
 bird php …  | bird composer …
 bird import herd [--install-php]
+bird skill [install|remove|print] [--dir PATH] # optional coding-agent skill
 ```
 
 ## Menu bar app
@@ -206,6 +230,8 @@ hoc, which is enough on your own Mac; "Open Bird at login" is in Settings.
 ~/.bird/php/8.4/      bin/php, bin/php-fpm, php.ini, conf.d/
 ~/.bird/ca/           local certificate authority, ca-bundle.pem for PHP
 ~/.bird/valet/        Certificates/<site>.test.crt|.key for Vite (~/.config/valet links here)
+~/.bird/skill/        optional coding-agent SKILL.md (`bird skill install`)
+~/.bird/tunnel/       optional Cloudflare named tunnel credentials (`bird share:login`)
 ~/.bird/log/          bird.log, php-8.4-fpm.log (rotated at 10 MB; 5 gzipped generations kept)
 ```
 

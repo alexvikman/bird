@@ -552,15 +552,21 @@ async fn control_command(state: &Arc<State>, req: &serde_json::Value) -> serde_j
                 _ => return json!({"ok": false, "error": "share needs a list `mail`"}),
             };
             let replace = req["replace"].as_bool().unwrap_or(false);
-            match state.tunnels.open(state, site, mail, replace).await {
+            let quick = req["quick"].as_bool().unwrap_or(false);
+            match state.tunnels.open(state, site, mail, replace, quick).await {
                 Ok(t) => json!({"ok": true, "url": t.url, "mail": t.mail, "ready": t.ready}),
                 Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
             }
         }
-        // Without a site: all of them.
+        // Without a site: all of them (or with `named: true`: only the named tunnel).
         Some("unshare") => {
-            let site = req.get("site").and_then(|s| s.as_str());
-            json!({"ok": true, "stopped": state.tunnels.close(site).await})
+            let stopped = if req["named"].as_bool().unwrap_or(false) {
+                state.tunnels.close_named().await
+            } else {
+                let site = req.get("site").and_then(|s| s.as_str());
+                state.tunnels.close(site).await
+            };
+            json!({"ok": true, "stopped": stopped})
         }
         Some("shutdown") => {
             state.shutdown.notify_one();
