@@ -851,10 +851,28 @@ fn parse_created_tunnel_id(stdout: &str, stderr: &str) -> Option<String> {
     None
 }
 
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Logs in to Cloudflare via `cloudflared`, creates a dedicated Bird named
 /// tunnel, and routes `*.<domain>` to it — no dashboard steps required.
 pub fn login(raw_domain: &str, overwrite_dns: bool) -> Result<(String, String)> {
     let domain = normalize_share_domain(raw_domain)?;
+
+    // Check cloudflared is installed before creating ~/.bird/tunnel.
+    std::process::Command::new("cloudflared")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(cloudflared_missing)?;
+
     let tunnel_dir = paths().tunnel_dir();
     std::fs::create_dir_all(&tunnel_dir)?;
     std::fs::set_permissions(&tunnel_dir, std::fs::Permissions::from_mode(0o700))?;
@@ -865,6 +883,7 @@ pub fn login(raw_domain: &str, overwrite_dns: bool) -> Result<(String, String)> 
     let _ = std::fs::remove_dir_all(&login_home);
     std::fs::create_dir_all(&login_home)?;
     std::fs::set_permissions(&login_home, std::fs::Permissions::from_mode(0o700))?;
+    let _cleanup_login_home = RemoveDirOnDrop(login_home.clone());
 
     let mut login_cmd = std::process::Command::new("cloudflared");
     clean_tunnel_env_std(&mut login_cmd);
@@ -875,7 +894,6 @@ pub fn login(raw_domain: &str, overwrite_dns: bool) -> Result<(String, String)> 
         .map_err(cloudflared_missing)?;
     let raw_cert = login_home.join(".cloudflared/cert.pem");
     if !status.success() || !raw_cert.is_file() {
-        let _ = std::fs::remove_dir_all(&login_home);
         bail!("Cloudflare login did not complete");
     }
 
@@ -883,7 +901,7 @@ pub fn login(raw_domain: &str, overwrite_dns: bool) -> Result<(String, String)> 
     let creds = paths().tunnel_credentials();
     std::fs::set_permissions(&raw_cert, std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(&raw_cert, &cert)?;
-    let _ = std::fs::remove_dir_all(&login_home);
+    drop(_cleanup_login_home);
 
     let tunnel_name = random_tunnel_name()?;
     let mut create_cmd = std::process::Command::new("cloudflared");
