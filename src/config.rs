@@ -57,6 +57,15 @@ pub struct Config {
     /// Cloudflare named tunnel UUID created by `bird share:login`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_tunnel: Option<String>,
+    /// Cloudflare Access application ID protecting `*.share_domain` (`bird share:access`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_access_app: Option<String>,
+    /// Cloudflare Access policy ID for `share_access_app`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_access_policy: Option<String>,
+    /// Email addresses (or `*@example.com`) allowed by Cloudflare Access on `*.share_domain`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub share_access_mail: Vec<String>,
     /// Parked directories: every subdirectory is served as `<dir>.<tld>`.
     pub paths: Vec<PathBuf>,
     /// memory_limit for single PHP versions, over `php_memory_mb`.
@@ -142,6 +151,9 @@ impl Default for Config {
             share_mail: Vec::new(),
             share_domain: None,
             share_tunnel: None,
+            share_access_app: None,
+            share_access_policy: None,
+            share_access_mail: Vec::new(),
             paths: Vec::new(),
             sites: BTreeMap::new(),
             proxies: BTreeMap::new(),

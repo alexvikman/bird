@@ -150,8 +150,25 @@ enum Command {
         /// Overwrite an existing `*.<domain>` DNS record if one already exists
         #[arg(long)]
         overwrite_dns: bool,
+        /// Also protect `*.<domain>` with Cloudflare Access for these email addresses (or `*@example.com`)
+        #[arg(long, value_name = "ADDRESS")]
+        mail: Vec<String>,
+        /// Cloudflare API token (`Access: Apps and Policies: Edit`) when used with `--mail`
+        #[arg(long, value_name = "TOKEN", requires = "mail")]
+        token: Option<String>,
     },
-    /// Delete Bird's named Cloudflare tunnel and remove its local credentials
+    /// Protect `*.<domain>` with Cloudflare Access email login:
+    /// `bird share:access me@example.com`, or `off` to remove it
+    #[command(name = "share:access")]
+    ShareAccess {
+        /// Email addresses (or `*@example.com`), or `off` to remove protection; omit to show status
+        #[arg(value_name = "ADDRESS")]
+        addresses: Vec<String>,
+        /// Cloudflare API token (`Access: Apps and Policies: Edit`)
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+    },
+    /// Delete Bird's named Cloudflare tunnel (and Access app, if any) and remove local credentials
     #[command(name = "share:logout")]
     ShareLogout,
     /// Take a shared site off the internet
@@ -436,7 +453,10 @@ pub fn main() -> Result<()> {
         Command::ShareLogin {
             domain,
             overwrite_dns,
-        } => share_login(domain, overwrite_dns),
+            mail,
+            token,
+        } => share_login(domain, overwrite_dns, &mail, token.as_deref()),
+        Command::ShareAccess { addresses, token } => share_access(&addresses, token.as_deref()),
         Command::ShareLogout => share_logout(),
         Command::Unshare { name, all } => unshare(name, all),
 
@@ -872,6 +892,7 @@ fn state(available: bool) -> Result<()> {
         "php_available_error": available_error,
         "share_mail": cfg.share_mail,
         "share_domain": cfg.share_domain,
+        "share_access_mail": cfg.share_access_mail,
         "paths": cfg.paths,
         "sites": sites,
         "proxies": proxies,
@@ -1040,10 +1061,17 @@ fn share(
     let name = target_site_or_proxy(&cfg, name)?;
     let domain = cfg.domain(&name);
     let explicit = !mail.is_empty();
+    let has_named = cfg.share_domain.is_some()
+        && cfg.share_tunnel.is_some()
+        && paths().tunnel_credentials().is_file();
+    let has_access = has_named && !cfg.share_access_mail.is_empty();
     let mail = if public {
         Vec::new()
     } else if !mail.is_empty() {
         mail_rules(mail)?
+    } else if !quick && has_access {
+        // The named domain already has Cloudflare Access protection.
+        Vec::new()
     } else if !cfg.share_mail.is_empty() {
         mail_rules(&cfg.share_mail).context("share_mail in config.toml")?
     } else {
@@ -1054,7 +1082,7 @@ fn share(
         && !mail.is_empty()
     {
         ui::warn(format!(
-            "using a quick tunnel because --mail only works on trycloudflare.com; pass --public to share on *.{share_domain}"
+            "using a quick tunnel because --mail only works on trycloudflare.com; use `bird share:access` to protect *.{share_domain} with Cloudflare Access, or pass --public"
         ));
     }
     if ui::is_tty() {
@@ -1079,8 +1107,16 @@ fn share(
         .context("the daemon gave no address")?;
     let ready = reply["ready"] == true || (wait && wait_until_shared(&name, url)?);
     ui::ok(format!("{domain} → {}", bold(url)));
+    let on_named_domain = cfg
+        .share_domain
+        .as_deref()
+        .is_some_and(|d| url.ends_with(&format!(".{d}")));
     let who = match mail_list(&reply["mail"]) {
         Some(mail) => format!("only {mail} can use the site, with a code sent by email,"),
+        None if on_named_domain && !cfg.share_access_mail.is_empty() => format!(
+            "only {} can use the site (Cloudflare Access),",
+            cfg.share_access_mail.join(", ")
+        ),
         None => "anyone with the address can use the site,".into(),
     };
     println!("  {}", dim(&format!("{who} until `bird unshare {name}`")));
@@ -1102,16 +1138,30 @@ fn share(
     Ok(())
 }
 
-fn share_login(domain: Option<String>, overwrite_dns: bool) -> Result<()> {
+fn share_login(
+    domain: Option<String>,
+    overwrite_dns: bool,
+    mail: &[String],
+    token: Option<&str>,
+) -> Result<()> {
     let mut cfg = Config::load()?;
     let Some(raw_domain) = domain else {
         match (&cfg.share_domain, &cfg.share_tunnel) {
             (Some(d), Some(id)) if paths().tunnel_credentials().is_file() => {
                 ui::ok(format!("logged in to Cloudflare for *.{d} (tunnel {id})"));
-                println!(
-                    "  {}",
-                    dim("`bird share` uses https://<site>.<domain>; `bird share:logout` removes it")
-                );
+                if !cfg.share_access_mail.is_empty() {
+                    ui::ok(format!(
+                        "Cloudflare Access protects *.{d} for {}",
+                        cfg.share_access_mail.join(", ")
+                    ));
+                } else {
+                    println!(
+                        "  {}",
+                        dim(&format!(
+                            "no Cloudflare Access policy; run `bird share:access me@example.com` to require login on *.{d}"
+                        ))
+                    );
+                }
             }
             (Some(d), _) => {
                 ui::warn(format!(
@@ -1119,7 +1169,9 @@ fn share_login(domain: Option<String>, overwrite_dns: bool) -> Result<()> {
                 ));
             }
             _ => {
-                println!("Not logged in to Cloudflare (using temporary trycloudflare.com quick tunnels).");
+                println!(
+                    "Not logged in to Cloudflare (using temporary trycloudflare.com quick tunnels)."
+                );
                 println!(
                     "Run {} with a domain in your Cloudflare account for instant tunnels.",
                     bold("bird share:login example.com")
@@ -1131,6 +1183,11 @@ fn share_login(domain: Option<String>, overwrite_dns: bool) -> Result<()> {
     if let Some(existing) = &cfg.share_domain {
         bail!("already logged in for *.{existing}; run `bird share:logout` first");
     }
+    let access_mail = if mail.is_empty() {
+        Vec::new()
+    } else {
+        mail_rules(mail)?
+    };
     let (domain, tunnel_id) = crate::tunnel::login(&raw_domain, overwrite_dns)?;
     cfg.share_domain = Some(domain.clone());
     cfg.share_tunnel = Some(tunnel_id.clone());
@@ -1139,12 +1196,16 @@ fn share_login(domain: Option<String>, overwrite_dns: bool) -> Result<()> {
     ui::ok(format!(
         "logged in to Cloudflare for *.{domain} (tunnel {tunnel_id})"
     ));
-    println!(
-        "  {}",
-        dim(&format!(
-            "`bird share` now serves sites at https://<site>.{domain} (use `--quick` for trycloudflare.com)"
-        ))
-    );
+    if !access_mail.is_empty() {
+        configure_access(&mut cfg, &access_mail, token)?;
+    } else {
+        println!(
+            "  {}",
+            dim(&format!(
+                "`bird share` now serves sites at https://<site>.{domain} (`bird share:access me@example.com` adds Cloudflare Access login)"
+            ))
+        );
+    }
     if domain.matches('.').count() >= 2 {
         ui::warn(format!(
             "*.{domain} is a multi-level wildcard: Cloudflare's free Universal SSL only covers one level (e.g. *.example.com); deeper wildcards need Cloudflare Advanced Certificate Manager"
@@ -1153,10 +1214,76 @@ fn share_login(domain: Option<String>, overwrite_dns: bool) -> Result<()> {
     Ok(())
 }
 
+fn configure_access(cfg: &mut Config, rules: &[String], token: Option<&str>) -> Result<()> {
+    let Some(domain) = cfg.share_domain.clone() else {
+        bail!("not logged in to Cloudflare; run `bird share:login <domain>` first");
+    };
+    let state = crate::access::ensure_access(
+        &domain,
+        rules,
+        cfg.share_access_app.as_deref(),
+        cfg.share_access_policy.as_deref(),
+        token,
+    )?;
+    cfg.share_access_app = Some(state.app_id);
+    cfg.share_access_policy = Some(state.policy_id);
+    cfg.share_access_mail = rules.to_vec();
+    cfg.save()?;
+    let _ = control::send(json!({"cmd": "reload"}));
+    ui::ok(format!(
+        "Cloudflare Access protects *.{domain} for {} (24h session)",
+        rules.join(", ")
+    ));
+    Ok(())
+}
+
+fn share_access(addresses: &[String], token: Option<&str>) -> Result<()> {
+    let mut cfg = Config::load()?;
+    let Some(domain) = cfg.share_domain.clone() else {
+        bail!("not logged in to Cloudflare; run `bird share:login <domain>` first");
+    };
+    if addresses.is_empty() {
+        if let Some(app_id) = &cfg.share_access_app {
+            ui::ok(format!(
+                "Cloudflare Access protects *.{domain} for {} (app {app_id})",
+                cfg.share_access_mail.join(", ")
+            ));
+            println!(
+                "  {}",
+                dim("run `bird share:access off` to remove it, or pass new email addresses to update")
+            );
+        } else {
+            println!("Cloudflare Access is not enabled for *.{domain}.");
+            println!(
+                "Run {} to require email login on shared sites.",
+                bold("bird share:access me@example.com")
+            );
+        }
+        return Ok(());
+    }
+    if matches!(addresses, [off] if off == "off") {
+        let Some(app_id) = cfg.share_access_app.clone() else {
+            ui::warn(format!("Cloudflare Access is not enabled for *.{domain}"));
+            return Ok(());
+        };
+        crate::access::remove_access(&app_id, token)?;
+        cfg.share_access_app = None;
+        cfg.share_access_policy = None;
+        cfg.share_access_mail.clear();
+        cfg.save()?;
+        let _ = control::send(json!({"cmd": "reload"}));
+        ui::ok(format!("removed Cloudflare Access protection for *.{domain}"));
+        return Ok(());
+    }
+    let rules = mail_rules(addresses)?;
+    configure_access(&mut cfg, &rules, token)
+}
+
 fn share_logout() -> Result<()> {
     let mut cfg = Config::load()?;
     if cfg.share_domain.is_none()
         && cfg.share_tunnel.is_none()
+        && cfg.share_access_app.is_none()
         && !paths().tunnel_dir().exists()
     {
         ui::warn("not logged in to Cloudflare");
@@ -1173,6 +1300,15 @@ fn share_logout() -> Result<()> {
     }
     let old_domain = cfg.share_domain.take();
     let old_tunnel = cfg.share_tunnel.take();
+    let old_access_app = cfg.share_access_app.take();
+    cfg.share_access_policy = None;
+    cfg.share_access_mail.clear();
+    if let Some(app_id) = old_access_app.as_deref() {
+        match crate::access::remove_access_best_effort(app_id) {
+            Some(warning) => ui::warn(warning),
+            None => ui::ok("removed Cloudflare Access application"),
+        }
+    }
     if let Some(warning) = crate::tunnel::logout(old_tunnel.as_deref())? {
         ui::warn(warning);
     }

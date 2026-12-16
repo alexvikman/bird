@@ -129,6 +129,10 @@ impl Paths {
         self.tunnel_dir().join("credentials.json")
     }
 
+    pub fn tunnel_access_token(&self) -> PathBuf {
+        self.tunnel_dir().join("access-token")
+    }
+
     /// Sockets and pid files. Unix socket paths are limited to 104 bytes on
     /// macOS, so a deep `BIRD_HOME` falls back to a per-user dir in /tmp.
     pub fn run(&self) -> PathBuf {

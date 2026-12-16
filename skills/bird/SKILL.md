@@ -52,9 +52,9 @@ Caveats:
 
 `bird share [NAME]` (defaults to the current directory's site) exposes a site or proxy via `cloudflared`:
 - Without login: opens a temporary Cloudflare quick tunnel (`https://….trycloudflare.com`, no account required) and waits up to 90s for Cloudflare DNS to propagate (`--no-wait` returns immediately).
-- With `bird share:login <domain>` (optional): shares immediately at `https://<site>.<domain>` through a named tunnel on the user's Cloudflare domain (`--quick` forces a temporary quick tunnel; `bird share:logout` removes it).
+- With `bird share:login <domain>` (optional): shares immediately at `https://<site>.<domain>` through a named tunnel on the user's Cloudflare domain (`--quick` forces a temporary quick tunnel; `bird share:access me@example.com` / `off` manages Cloudflare Access email login on `*.<domain>`; `bird share:logout` removes both).
 
-- **Access control:** anyone with the URL can reach the site (including debug error pages) unless `--mail me@example.com` (or `bird share:mail …`, quick tunnels only) or Cloudflare Access on the custom domain is configured. Check `share_mail` and `share_domain` in `bird state` when needed, and state in your reply whether the tunnel is public or email-restricted.
+- **Access control:** anyone with the URL can reach the site (including debug error pages) unless Cloudflare Access (`bird share:access …` on a named domain) or `--mail me@example.com` (`bird share:mail …`, quick tunnels only) is set. Check `share_access_mail`, `share_mail`, and `share_domain` in `bird state` when needed, and state in your reply whether the tunnel is public or email-restricted.
 - Run `bird unshare [NAME|--all]` when done unless the user asks to keep the tunnel open.
 - Vite's dev server is unreachable over quick tunnels; stop it and run `npm run build` when assets are needed remotely.
 - Clear domain-pinned env vars (`APP_URL`, `SESSION_DOMAIN`, `ASSET_URL`) if links or redirects bounce back to `*.test`.

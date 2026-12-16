@@ -125,9 +125,14 @@ so it needs `cloudflared` (`brew install cloudflared`) but no account.
   After that, `bird share` serves sites at `https://<site>.example.com` in
   seconds, without quick-tunnel DNS waits or rate limits (and unshared
   subdomains return 404). Free Cloudflare Universal SSL covers one level
-  (`*.example.com`). Use `bird share --quick` (or `--mail …`, which only works
-  on quick tunnels) to use `trycloudflare.com`, and `bird share:logout` to
-  delete the tunnel and local credentials.
+  (`*.example.com`). To require email login (24h session) in front of
+  `*.example.com`, run `bird share:access me@example.com` (or pass `--mail`
+  directly to `bird share:login`) — Bird opens a pre-filled link for a scoped
+  Cloudflare API token (`Access: Apps and Policies: Edit`) and creates/updates
+  the wildcard Cloudflare Access app and policy automatically; `bird
+  share:access off` removes it. Use `bird share --quick` to use
+  `trycloudflare.com`, and `bird share:logout` to delete the tunnel, Access app
+  and local credentials.
 
 ### Vite over HTTPS
 
@@ -177,7 +182,8 @@ bird secure [NAME] | unsecure [NAME]          # redirect HTTP → HTTPS
 bird proxy NAME http://127.0.0.1:5173 | unproxy NAME
 bird share [NAME] [--mail ADDRESS|--public|--quick] | unshare [NAME|--all]   # a public address through a Cloudflare tunnel
 bird share:mail [ADDRESS…|off]                 # who gets into shared sites (default: anyone)
-bird share:login [DOMAIN] [--overwrite-dns] | share:logout   # optional Cloudflare login for instant *.DOMAIN tunnels
+bird share:login [DOMAIN] [--mail ADDRESS…] [--overwrite-dns] | share:logout   # optional Cloudflare login for instant *.DOMAIN tunnels
+bird share:access [ADDRESS…|off] [--token TOKEN]   # protect *.DOMAIN with Cloudflare Access email login
 bird use 8.4 | isolate 8.3 [--site NAME] | unisolate | which-php
 bird php:install 8.3 8.4 | php:list [--available] | php:update | php:remove 8.3
 bird php:limits [--memory MB|-1] [--upload MB] [--php 8.3]   # memory_limit, upload size

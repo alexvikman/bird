@@ -1,3 +1,4 @@
+mod access;
 mod certs;
 mod cli;
 mod config;
