@@ -168,6 +168,107 @@ struct WindowDragArea: NSViewRepresentable {
     func updateNSView(_ view: DragView, context: Context) {}
 }
 
+/// Holds initial window focus so a pane's first text field (such as Settings'
+/// "Only let in") is not focused automatically when the window opens or the
+/// pane appears. Clicking the field or pressing Tab still focuses it normally.
+struct NoInitialFocus: NSViewRepresentable {
+    final class FocusSinkView: NSView {
+        private var observers: [NSObjectProtocol] = []
+        private var claimOnBecomeKey = true
+
+        override var acceptsFirstResponder: Bool { true }
+        override var focusRingType: NSFocusRingType {
+            get { .none }
+            set {}
+        }
+
+        deinit {
+            for observer in observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil, let window {
+                if window.initialFirstResponder === self {
+                    window.initialFirstResponder = nil
+                }
+                removeObservers()
+            }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeObservers()
+            guard let window else { return }
+
+            claimOnBecomeKey = true
+            window.initialFirstResponder = self
+
+            let center = NotificationCenter.default
+            observers.append(center.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleWindowDidBecomeKey() }
+            })
+            observers.append(center.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleWindowWillClose() }
+            })
+
+            if window.isKeyWindow {
+                claimOnBecomeKey = false
+                claimFocus(in: window)
+            }
+        }
+
+        private func handleWindowDidBecomeKey() {
+            guard let window else { return }
+            if claimOnBecomeKey || window.firstResponder === window {
+                claimOnBecomeKey = false
+                claimFocus(in: window)
+            }
+        }
+
+        private func handleWindowWillClose() {
+            claimOnBecomeKey = true
+            guard let window else { return }
+            window.initialFirstResponder = self
+            window.makeFirstResponder(nil)
+        }
+
+        private func claimFocus(in window: NSWindow) {
+            window.initialFirstResponder = self
+            window.makeFirstResponder(self)
+            // SwiftUI can move focus to a newly mounted TextField on the next
+            // run-loop turn after viewDidMoveToWindow or becomeKey.
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                if window.firstResponder !== self {
+                    window.makeFirstResponder(self)
+                }
+            }
+        }
+
+        private func removeObservers() {
+            let center = NotificationCenter.default
+            for observer in observers {
+                center.removeObserver(observer)
+            }
+            observers.removeAll()
+        }
+    }
+
+    func makeNSView(context: Context) -> FocusSinkView { FocusSinkView() }
+    func updateNSView(_ view: FocusSinkView, context: Context) {}
+}
+
 // MARK: - List and detail
 
 /// A list on the left, and what is selected in it on the right.

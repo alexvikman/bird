@@ -83,6 +83,7 @@ struct SettingsPane: View {
                 .frame(maxWidth: Metrics.content, alignment: .leading)
                 .padding(Metrics.side)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(NoInitialFocus())
             }
         }
     }

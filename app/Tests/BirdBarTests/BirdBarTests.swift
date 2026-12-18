@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import BirdBar
 
@@ -519,5 +521,85 @@ struct ProcessAndQueueTests {
         #expect(model.error == nil)
         #expect(model.state?.phpVersions.first?.version == "8.4.27")
         #expect(model.updates.isEmpty)
+    }
+}
+
+@Suite("Initial focus")
+struct InitialFocusTests {
+    private func isTextInput(_ responder: NSResponder?) -> Bool {
+        (responder is NSTextView) || (responder is NSTextField)
+    }
+
+    @Test("SettingsPane does not auto-focus the Only let in field, while Tab and manual focus still work")
+    @MainActor
+    func settingsDoesNotAutoFocusMailField() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bird-focus-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fakeBird = dir.appendingPathComponent("bird")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "state" ]; then
+          cat <<'JSON'
+        {"bird_version":"0.4.25","bird_home":"\(dir.path)","log":"\(dir.path)/daemon.log","service_installed":true,"daemon":null,"tld":"test","php":"8.4","opcache":true,"xdebug":"off","php_versions":[{"minor":"8.4","version":"8.4.27","source":"bird","xdebug":true,"memory_mb":512,"upload_mb":128,"memory_mb_override":null,"upload_mb_override":null,"update":null}],"php_memory_mb":null,"php_upload_mb":null,"php_available":null,"php_available_error":null,"sites":[{"name":"alpha","domain":"alpha.test","url":"https://alpha.test","path":"\(dir.path)","kind":"linked","secure":true,"php":"8.4","php_source":"global","php_installed":true}],"proxies":[],"share_mail":[],"paths":[]}
+        JSON
+          exit 0
+        fi
+        exit 0
+        """
+        try script.write(to: fakeBird, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBird.path)
+
+        let model = BirdModel(bird: fakeBird, startBackground: false)
+        await model.refresh()
+        model.pane = .settings
+
+        let host = NSHostingView(rootView: MainWindow(model: model).frame(width: 1040, height: 680))
+        host.frame.size = NSSize(width: 1040, height: 680)
+        let window = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 1040, height: 680),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false)
+        window.autorecalculatesKeyViewLoop = true
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        window.recalculateKeyViewLoop()
+
+        // 1. Opening directly on Settings focuses the sink, not the text field.
+        if let initial = window.initialFirstResponder {
+            window.makeFirstResponder(initial)
+        } else {
+            window.selectKeyView(following: host)
+        }
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(!isTextInput(window.firstResponder), "Expected SettingsPane not to focus text field on open, got \(String(describing: window.firstResponder))")
+
+        // 2. Pressing Tab still moves focus to the Only let in field.
+        window.selectNextKeyView(nil)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(isTextInput(window.firstResponder), "Expected Tab to focus Only let in field, got \(String(describing: window.firstResponder))")
+
+        // 3. Re-activating the open window preserves intentional user focus in the field.
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(isTextInput(window.firstResponder), "Expected existing field focus to be preserved on re-activation")
+
+        // 4. Closing and reopening the window clears focus from the field again.
+        NotificationCenter.default.post(name: NSWindow.willCloseNotification, object: window)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(!isTextInput(window.firstResponder), "Expected reopened window not to focus text field, got \(String(describing: window.firstResponder))")
+
+        // 5. Switching from another pane to Settings does not focus the text field.
+        model.pane = .sites
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        model.pane = .settings
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        #expect(!isTextInput(window.firstResponder), "Expected switching to Settings not to focus text field, got \(String(describing: window.firstResponder))")
     }
 }
