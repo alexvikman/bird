@@ -1250,7 +1250,9 @@ fn share_access(addresses: &[String], token: Option<&str>) -> Result<()> {
             ));
             println!(
                 "  {}",
-                dim("run `bird share:access off` to remove it, or pass new email addresses to update")
+                dim(
+                    "run `bird share:access off` to remove it, or pass new email addresses to update"
+                )
             );
         } else {
             println!("Cloudflare Access is not enabled for *.{domain}.");
@@ -1272,7 +1274,9 @@ fn share_access(addresses: &[String], token: Option<&str>) -> Result<()> {
         cfg.share_access_mail.clear();
         cfg.save()?;
         let _ = control::send(json!({"cmd": "reload"}));
-        ui::ok(format!("removed Cloudflare Access protection for *.{domain}"));
+        ui::ok(format!(
+            "removed Cloudflare Access protection for *.{domain}"
+        ));
         return Ok(());
     }
     let rules = mail_rules(addresses)?;

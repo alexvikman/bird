@@ -52,8 +52,7 @@ fn remove_link_if_bird(link: &Path, target: &Path) -> Result<bool> {
     if link_state_of(link, target) != Link::Bird {
         return Ok(false);
     }
-    std::fs::remove_file(link)
-        .with_context(|| format!("could not remove {}", link.display()))?;
+    std::fs::remove_file(link).with_context(|| format!("could not remove {}", link.display()))?;
     Ok(true)
 }
 
@@ -79,13 +78,11 @@ fn default_targets(home: &Path) -> Vec<Target> {
 }
 
 fn write_skill_file(dir: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("could not create {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
     let file = dir.join(SKILL_FILE);
     // Write next to the destination and rename so readers never see a partial file.
     let tmp = dir.join(format!(".{SKILL_FILE}.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, SKILL_MD)
-        .with_context(|| format!("could not write {}", tmp.display()))?;
+    std::fs::write(&tmp, SKILL_MD).with_context(|| format!("could not write {}", tmp.display()))?;
     std::fs::rename(&tmp, &file)
         .with_context(|| format!("could not install {}", file.display()))?;
     Ok(file)
@@ -149,7 +146,9 @@ pub fn remove(dir: Option<PathBuf>) -> Result<()> {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 ui::warn(format!("no skill found at {}", file.display()));
             }
-            Err(e) => return Err(e).with_context(|| format!("could not remove {}", file.display())),
+            Err(e) => {
+                return Err(e).with_context(|| format!("could not remove {}", file.display()));
+            }
         }
         return Ok(());
     }
@@ -230,10 +229,7 @@ fn status_in(skill_dir: &Path, home: &Path) -> Result<()> {
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             println!("Bird's coding-agent skill is not installed.");
-            println!(
-                "Run {} to install it.",
-                ui::bold("bird skill install")
-            );
+            println!("Run {} to install it.", ui::bold("bird skill install"));
         }
         Err(e) => return Err(e).with_context(|| format!("could not read {}", file.display())),
     }
@@ -380,10 +376,12 @@ mod tests {
 
         install(Some(target_dir.clone())).unwrap();
         let file = target_dir.join("bird/SKILL.md");
-        assert!(std::fs::symlink_metadata(target_dir.join("bird"))
-            .unwrap()
-            .file_type()
-            .is_dir());
+        assert!(
+            std::fs::symlink_metadata(target_dir.join("bird"))
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), SKILL_MD);
 
         remove(Some(target_dir.clone())).unwrap();

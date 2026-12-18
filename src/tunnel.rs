@@ -772,7 +772,9 @@ pub fn normalize_share_domain(raw: &str) -> Result<String> {
         bail!("not a valid domain: {raw:?} (expected e.g. example.com)");
     }
     if domain == "trycloudflare.com" || domain.ends_with(".trycloudflare.com") {
-        bail!("trycloudflare.com is Cloudflare's quick-tunnel domain; pass a domain in your Cloudflare account");
+        bail!(
+            "trycloudflare.com is Cloudflare's quick-tunnel domain; pass a domain in your Cloudflare account"
+        );
     }
     for label in domain.split('.') {
         let valid = !label.is_empty()
@@ -1303,8 +1305,14 @@ mod tests {
 
     #[test]
     fn normalizes_share_domains() {
-        assert_eq!(normalize_share_domain("Example.COM.").unwrap(), "example.com");
-        assert_eq!(normalize_share_domain("*.dev.example.se").unwrap(), "dev.example.se");
+        assert_eq!(
+            normalize_share_domain("Example.COM.").unwrap(),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_share_domain("*.dev.example.se").unwrap(),
+            "dev.example.se"
+        );
         for bad in [
             "",
             "localhost",
@@ -1322,7 +1330,10 @@ mod tests {
     #[test]
     fn builds_valid_share_labels() {
         assert_eq!(share_label("dacar-web"), "dacar-web");
-        assert_eq!(share_label("merinfo-web.ifgdev.com"), "merinfo-web-ifgdev-com");
+        assert_eq!(
+            share_label("merinfo-web.ifgdev.com"),
+            "merinfo-web-ifgdev-com"
+        );
         assert_eq!(share_label("My_App--Test!"), "my-app-test");
         assert_eq!(share_label("..."), "site");
         assert_eq!(share_label(&"a".repeat(80)).len(), 63);

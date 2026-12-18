@@ -104,7 +104,11 @@ fn save_token(token: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_token(account_id: &str, explicit: Option<&str>, allow_prompt: bool) -> Result<(String, bool)> {
+fn resolve_token(
+    account_id: &str,
+    explicit: Option<&str>,
+    allow_prompt: bool,
+) -> Result<(String, bool)> {
     if let Some(t) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok((t.to_string(), true));
     }
@@ -186,12 +190,16 @@ fn format_cf_error(status: StatusCode, body: &str) -> String {
     };
     let lower = detail.to_ascii_lowercase();
     let mut out = format!("Cloudflare API returned {status}: {detail}");
-    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN || codes.contains(&10000)
+    if status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+        || codes.contains(&10000)
     {
         out.push_str(
             "\nMake sure the API token has `Account → Access: Apps and Policies: Edit` (and run with `--token <NEW_TOKEN>` to replace a saved token).",
         );
-    } else if lower.contains("organization") || lower.contains("zero trust") || codes.contains(&12130)
+    } else if lower.contains("organization")
+        || lower.contains("zero trust")
+        || codes.contains(&12130)
     {
         out.push_str(
             "\nActivate the free Cloudflare Zero Trust plan once at https://one.dash.cloudflare.com (with One-time PIN enabled under Settings → Authentication → Login methods), then retry.",
@@ -347,9 +355,7 @@ pub fn remove_access_best_effort(app_id: &str) -> Option<String> {
         ));
     };
     let Ok(http) = client() else {
-        return Some(format!(
-            "could not delete Cloudflare Access app {app_id}"
-        ));
+        return Some(format!("could not delete Cloudflare Access app {app_id}"));
     };
     match delete_app(&http, &account_id, &token, app_id) {
         Ok(()) => None,
@@ -377,10 +383,7 @@ mod tests {
 
     #[test]
     fn builds_access_include_rules() {
-        let rules = include_rules(&[
-            "me@example.com".to_string(),
-            "*@company.se".to_string(),
-        ]);
+        let rules = include_rules(&["me@example.com".to_string(), "*@company.se".to_string()]);
         assert_eq!(
             rules,
             vec![
@@ -393,7 +396,9 @@ mod tests {
     #[test]
     fn builds_prefilled_token_template_url() {
         let url = token_template_url("acc-999");
-        assert!(url.starts_with("https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys="));
+        assert!(
+            url.starts_with("https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=")
+        );
         assert!(url.contains("accountId=acc-999"));
         assert!(url.contains("access"));
     }
