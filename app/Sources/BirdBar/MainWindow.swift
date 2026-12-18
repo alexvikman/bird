@@ -13,6 +13,10 @@ struct MainWindow: View {
             Divider()
             VStack(spacing: 0) {
                 content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let state = model.state, !state.activeTunnels.isEmpty {
+                    Divider()
+                    SharedBanner(model: model, state: state, tunnels: state.activeTunnels)
+                }
                 if let error = model.error {
                     Divider()
                     ErrorBanner(
@@ -63,6 +67,85 @@ struct MainWindow: View {
             }
         } else {
             WaitingPane(model: model)
+        }
+    }
+}
+
+/// Temporary notice shown while one or more sites/proxies are shared on the
+/// internet, with direct controls to copy, open or stop sharing.
+private struct SharedBanner: View {
+    @ObservedObject var model: BirdModel
+    let state: BirdState
+    let tunnels: [Tunnel]
+
+    private var anyStarting: Bool {
+        tunnels.contains { $0.ready == false }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if tunnels.count > 1 {
+                HStack(spacing: 8) {
+                    Label("Sharing \(tunnels.count) sites on the internet", systemImage: "globe")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(anyStarting ? Color.orange : Color.accentColor)
+                    Spacer()
+                    Button("Stop All") { model.unshareAll() }
+                        .controlSize(.small)
+                        .disabled(model.isBusy)
+                }
+            }
+            ForEach(tunnels) { tunnel in
+                row(tunnel)
+            }
+        }
+        .padding(.vertical, 9)
+        .padding(.horizontal, 16)
+        .background((anyStarting ? Color.orange : Color.accentColor).opacity(0.08))
+    }
+
+    private func row(_ tunnel: Tunnel) -> some View {
+        let domain = state.domain(forTunnel: tunnel.site)
+        let starting = tunnel.ready == false
+        let closing = model.closing.contains(tunnel.site)
+
+        return HStack(spacing: 8) {
+            if starting || closing {
+                ProgressView().controlSize(.mini)
+            } else {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 7, height: 7)
+            }
+            Button(domain) { model.selectShared(tunnel.site) }
+                .buttonStyle(.plain)
+                .font(.callout.weight(.semibold))
+                .lineLimit(1)
+                .help("Show \(domain)")
+            if starting {
+                Text("Waiting for Cloudflare…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                Text(tunnel.url)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 8)
+            if !starting {
+                Button("Copy") { model.copy(tunnel.url) }
+                    .controlSize(.small)
+                Button("Open") { model.open(tunnel.url) }
+                    .controlSize(.small)
+            }
+            Button("Stop") { model.unshare(tunnel.site) }
+                .controlSize(.small)
+                .disabled(closing || model.isBusy)
+                .help("Stop sharing \(domain)")
         }
     }
 }

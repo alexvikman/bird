@@ -65,17 +65,33 @@ struct ProxiesPane: View {
         ui.adding = true
     }
 
+    private var sortedProxies: [Proxy] {
+        state.proxies.sorted { a, b in
+            let aShared = state.tunnel(a.name) != nil
+            let bShared = state.tunnel(b.name) != nil
+            if aShared != bShared { return aShared }
+            return a.domain.localizedStandardCompare(b.domain) == .orderedAscending
+        }
+    }
+
     private var list: some View {
-        List(selection: Binding(get: { selected?.id }, set: { if let id = $0 { model.selectedProxy = id } })) {
-            ForEach(state.proxies) { proxy in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(proxy.domain).fontWeight(.medium)
-                    Text(proxy.upstream).font(.system(size: 11)).foregroundStyle(.secondary)
+        let shared = sortedProxies.filter { state.tunnel($0.name) != nil }
+        let others = sortedProxies.filter { state.tunnel($0.name) == nil }
+
+        return List(selection: Binding(get: { selected?.id }, set: { if let id = $0 { model.selectedProxy = id } })) {
+            if !shared.isEmpty {
+                GroupLabel(title: "Shared", count: shared.count).paneLabel(first: true)
+                ForEach(shared) { proxy in
+                    proxyRow(proxy)
                 }
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .paneRow()
-                .tag(proxy.id)
+            }
+            if !others.isEmpty {
+                if !shared.isEmpty {
+                    GroupLabel(title: "Proxies", count: others.count).paneLabel(first: false)
+                }
+                ForEach(others) { proxy in
+                    proxyRow(proxy)
+                }
             }
         }
         .paneList()
@@ -84,6 +100,19 @@ struct ProxiesPane: View {
             if let proxy = state.proxies.first(where: { $0.id == ids.first }) {
                 Button("Open in Browser") { model.open(proxy.url) }
                 Button("Copy URL") { model.copy(proxy.url) }
+                if let tunnel = state.tunnel(proxy.name) {
+                    Divider()
+                    if tunnel.ready != false {
+                        Button("Open Public URL") { model.open(tunnel.url) }
+                        Button("Copy Public URL") { model.copy(tunnel.url) }
+                    }
+                    Button("Stop Sharing") { model.unshare(proxy.name) }
+                        .disabled(model.isBusy || model.closing.contains(proxy.name))
+                } else if state.running {
+                    Divider()
+                    Button("Share on the Internet") { model.share(proxy.name) }
+                        .disabled(model.isBusy || model.opening.contains(proxy.name))
+                }
                 Divider()
                 Button("Remove…") { ui.removeCandidate = proxy }
                     .disabled(model.isBusy)
@@ -91,6 +120,23 @@ struct ProxiesPane: View {
         } primaryAction: { ids in
             state.proxies.filter { ids.contains($0.id) }.forEach { model.open($0.url) }
         }
+    }
+
+    private func proxyRow(_ proxy: Proxy) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(proxy.domain).fontWeight(.medium)
+                Text(proxy.upstream).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .truncationMode(.middle)
+            Spacer(minLength: 4)
+            if let tunnel = state.tunnel(proxy.name) {
+                SharedBadge(tunnel: tunnel)
+            }
+        }
+        .paneRow()
+        .tag(proxy.id)
     }
 
     private func detail(_ proxy: Proxy) -> some View {

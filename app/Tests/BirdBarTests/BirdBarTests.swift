@@ -238,4 +238,64 @@ struct ProcessAndQueueTests {
         await model.refresh()
         #expect(model.error?.contains("demo.test") == true)
     }
+
+    @Test("Computes shared site/proxy helpers and unshares all without drop error")
+    @MainActor
+    func sharedHelpersAndUnshareAll() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bird-share-all-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let stateFile = dir.appendingPathComponent("state.json")
+        let fakeBird = dir.appendingPathComponent("bird")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "state" ]; then
+          cat "\(stateFile.path)"
+          exit 0
+        fi
+        if [ "$1" = "unshare" ] && [ "$2" = "--all" ]; then
+          cat <<'JSON' > "\(stateFile.path)"
+        {"bird_version":"0.4.24","bird_home":"\(dir.path)","log":"\(dir.path)/daemon.log","service_installed":true,"daemon":{"version":"0.4.24","pid":123,"uptime_secs":null,"fpm":[],"tunnels":[]},"tld":"test","php":"8.5","opcache":true,"xdebug":"off","php_versions":[],"php_memory_mb":null,"php_upload_mb":null,"php_available":null,"php_available_error":null,"sites":[{"name":"alpha","domain":"alpha.test","url":"https://alpha.test","path":"\(dir.path)","kind":"linked","secure":true,"php":"8.5","php_source":"global","php_installed":true}],"proxies":[{"name":"vite","domain":"vite.test","url":"https://vite.test","upstream":"http://127.0.0.1:5173","secure":false}],"share_mail":[],"share_domain":"example.com","share_access_mail":["me@example.com"],"paths":[]}
+        JSON
+          exit 0
+        fi
+        exit 0
+        """
+        try script.write(to: fakeBird, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBird.path)
+
+        let initialJson = """
+        {"bird_version":"0.4.24","bird_home":"\(dir.path)","log":"\(dir.path)/daemon.log","service_installed":true,"daemon":{"version":"0.4.24","pid":123,"uptime_secs":null,"fpm":[],"tunnels":[{"site":"vite","url":"https://vite.example.com","mail":[],"ready":true},{"site":"alpha","url":"https://alpha.example.com","mail":[],"ready":false}]},"tld":"test","php":"8.5","opcache":true,"xdebug":"off","php_versions":[],"php_memory_mb":null,"php_upload_mb":null,"php_available":null,"php_available_error":null,"sites":[{"name":"alpha","domain":"alpha.test","url":"https://alpha.test","path":"\(dir.path)","kind":"linked","secure":true,"php":"8.5","php_source":"global","php_installed":true}],"proxies":[{"name":"vite","domain":"vite.test","url":"https://vite.test","upstream":"http://127.0.0.1:5173","secure":false}],"share_mail":[],"share_domain":"example.com","share_access_mail":["me@example.com"],"paths":[]}
+        """
+        try initialJson.write(to: stateFile, atomically: true, encoding: .utf8)
+
+        let model = BirdModel(bird: fakeBird, startBackground: false)
+        await model.refresh()
+
+        let state = try #require(model.state)
+        #expect(state.activeTunnels.map(\.site) == ["alpha", "vite"])
+        #expect(state.sharedSiteCount == 1)
+        #expect(state.sharedProxyCount == 1)
+        #expect(state.domain(forTunnel: "alpha") == "alpha.test")
+        #expect(state.domain(forTunnel: "vite") == "vite.test")
+        #expect(state.isOnNamedDomain(state.activeTunnels[0]))
+
+        model.selectShared("vite")
+        #expect(model.pane == .proxies)
+        #expect(model.selectedProxy == "vite")
+
+        model.selectShared("alpha")
+        #expect(model.pane == .sites)
+        #expect(model.selectedSite == "alpha")
+
+        model.unshareAll(fromMenu: true)
+        // Wait for queued command to finish.
+        for _ in 0..<40 where model.state?.activeTunnels.isEmpty != true {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(model.state?.activeTunnels.isEmpty == true)
+        #expect(model.error == nil)
+    }
 }

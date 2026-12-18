@@ -61,13 +61,17 @@ struct BirdBarApp: App {
 }
 
 /// The menu bar icon: filled while Bird runs, outlined when it is stopped; a
-/// dot when an update is waiting.
+/// dot when a site is shared or an update is waiting.
 struct MenuBarLabel: View {
     @ObservedObject var model: BirdModel
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Image(nsImage: MenuBarIcon.image(running: model.state?.running == true, dot: model.updateWaiting))
+        let sharedCount = model.state?.activeTunnels.count ?? 0
+        Image(nsImage: MenuBarIcon.image(
+            running: model.state?.running == true,
+            dot: model.updateWaiting || sharedCount > 0,
+            sharedCount: sharedCount))
             // A menu bar app shows nothing but its icon when it is opened.
             // The window opens by itself, once, right after the installer
             // (which starts the app with --open-window) and when Bird is not
@@ -82,10 +86,10 @@ struct MenuBarLabel: View {
 
 enum MenuBarIcon {
     /// Bird's swift (as in the app icon): filled while Bird runs, outlined
-    /// when it is stopped, with a small dot in the top right corner when an
-    /// update is waiting. A template image, so it follows the menu bar's
-    /// light/dark appearance.
-    static func image(running: Bool, dot: Bool) -> NSImage {
+    /// when it is stopped, with a small dot in the top right corner when a
+    /// site is shared or an update is waiting. A template image, so it follows
+    /// the menu bar's light/dark appearance.
+    static func image(running: Bool, dot: Bool, sharedCount: Int = 0) -> NSImage {
         let bird = NSRect(x: 0, y: 0, width: 20, height: 17)
         let size = NSSize(width: bird.width + (dot ? 8 : 0), height: bird.height)
         let image = NSImage(size: size, flipped: false) { rect in
@@ -106,7 +110,13 @@ enum MenuBarIcon {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = dot ? "Bird, update available" : "Bird"
+        if sharedCount > 0 {
+            image.accessibilityDescription = sharedCount == 1
+                ? "Bird, sharing 1 site"
+                : "Bird, sharing \(sharedCount) sites"
+        } else {
+            image.accessibilityDescription = dot ? "Bird, update available" : "Bird"
+        }
         return image
     }
 

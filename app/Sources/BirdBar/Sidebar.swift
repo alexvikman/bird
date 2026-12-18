@@ -65,6 +65,7 @@ struct Sidebar: View {
                     pane: pane,
                     selected: model.state != nil && model.pane == pane,
                     badge: badge(pane),
+                    shared: sharedCount(pane),
                     attention: attention(pane)
                 ) {
                     model.pane = pane
@@ -80,6 +81,14 @@ struct Sidebar: View {
         switch pane {
         case .sites: model.state?.sites.count ?? 0
         case .proxies: model.state?.proxies.count ?? 0
+        default: 0
+        }
+    }
+
+    private func sharedCount(_ pane: Pane) -> Int {
+        switch pane {
+        case .sites: model.state?.sharedSiteCount ?? 0
+        case .proxies: model.state?.sharedProxyCount ?? 0
         default: 0
         }
     }
@@ -103,10 +112,19 @@ private struct SidebarLink: View {
     let pane: Pane
     let selected: Bool
     let badge: Int
+    let shared: Int
     let attention: String?
     let action: () -> Void
     @StateObject private var ui = HoverUI()
     @Environment(\.isEnabled) private var enabled
+
+    private var helpText: String {
+        if let attention { return attention }
+        if shared > 0 {
+            return shared == 1 ? "Sharing 1 item on the internet" : "Sharing \(shared) items on the internet"
+        }
+        return ""
+    }
 
     var body: some View {
         Button(action: action) {
@@ -119,6 +137,11 @@ private struct SidebarLink: View {
                     .font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.75))
                 Spacer(minLength: 0)
+                if shared > 0 {
+                    Image(systemName: "globe")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
                 if attention != nil {
                     Circle().fill(.orange).frame(width: 7, height: 7)
                 } else if badge > 0 {
@@ -137,9 +160,9 @@ private struct SidebarLink: View {
         .buttonStyle(.plain)
         .opacity(enabled ? 1 : 0.5)
         .onHover { ui.hovering = $0 }
-        .help(attention ?? "")
+        .help(helpText)
         .accessibilityLabel(pane.title)
-        .accessibilityValue(attention ?? (badge > 0 ? "\(badge)" : ""))
+        .accessibilityValue(attention ?? (shared > 0 ? "\(badge), \(shared) shared" : (badge > 0 ? "\(badge)" : "")))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 

@@ -120,6 +120,19 @@ struct SitesPane: View {
                     Button("Open in \(model.terminal.name)") { model.openInTerminal(site.path) }
                         .disabled(!exists)
                     Button("Copy URL") { model.copy(site.url) }
+                    if let tunnel = state.tunnel(site.name) {
+                        Divider()
+                        if tunnel.ready != false {
+                            Button("Open Public URL") { model.open(tunnel.url) }
+                            Button("Copy Public URL") { model.copy(tunnel.url) }
+                        }
+                        Button("Stop Sharing") { model.unshare(site.name) }
+                            .disabled(model.isBusy || model.closing.contains(site.name))
+                    } else if state.running {
+                        Divider()
+                        Button("Share on the Internet") { model.share(site.name) }
+                            .disabled(model.isBusy || model.opening.contains(site.name))
+                    }
                     if site.kind == "linked" {
                         Divider()
                         Button("Unlink…") { ui.unlinkCandidate = site }
@@ -167,16 +180,24 @@ struct SitesPane: View {
         let filtering = !ui.query.trimmingCharacters(in: .whitespaces).isEmpty
         func parent(_ site: Site) -> String { (site.path as NSString).deletingLastPathComponent }
 
-        var groups = [
-            SiteGroup(title: "Linked", folder: nil, sites: sites.filter { $0.kind == "linked" }),
+        let shared = sites.filter { state.tunnel($0.name) != nil }
+        let sharedNames = Set(shared.map(\.name))
+        let rest = sites.filter { !sharedNames.contains($0.name) }
+
+        var groups: [SiteGroup] = []
+        if !shared.isEmpty {
+            groups.append(SiteGroup(title: "Shared", folder: nil, sites: shared))
+        }
+        groups += [
+            SiteGroup(title: "Linked", folder: nil, sites: rest.filter { $0.kind == "linked" }),
         ].filter { !$0.sites.isEmpty }
         // A parked folder is listed without projects too: it is still served.
         groups += state.paths.map { folder in
             SiteGroup(
                 title: abbreviate(folder), folder: folder,
-                sites: sites.filter { $0.kind == "parked" && parent($0) == folder })
+                sites: rest.filter { $0.kind == "parked" && parent($0) == folder })
         }.filter { !filtering || !$0.sites.isEmpty }
-        let other = sites.filter { $0.kind == "parked" && !state.paths.contains(parent($0)) }
+        let other = rest.filter { $0.kind == "parked" && !state.paths.contains(parent($0)) }
         if !other.isEmpty {
             groups.append(SiteGroup(title: "Parked", folder: nil, sites: other))
         }
@@ -279,12 +300,7 @@ private struct SiteRow: View {
                     .help("Folder not found on disk")
             }
             if let tunnel {
-                Image(systemName: "globe")
-                    .font(.system(size: 11))
-                    .foregroundStyle(tunnel.ready == false ? Color.orange : Color.accentColor)
-                    .help(tunnel.ready == false
-                        ? "Waiting for Cloudflare tunnel address…"
-                        : "On the internet through a tunnel")
+                SharedBadge(tunnel: tunnel)
             }
             if site.secure {
                 Image(systemName: "lock.fill")
@@ -313,6 +329,32 @@ private struct SiteRow: View {
 }
 
 // MARK: - Sharing
+
+/// Compact pill shown on site and proxy rows while shared over a tunnel.
+struct SharedBadge: View {
+    let tunnel: Tunnel
+
+    private var starting: Bool { tunnel.ready == false }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(starting ? Color.orange : Color.accentColor)
+                .frame(width: 6, height: 6)
+            Text(starting ? "Starting" : "Shared")
+                .font(.system(size: 10, weight: .semibold))
+        }
+        .foregroundStyle(starting ? Color.orange : Color.accentColor)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(
+            Capsule()
+                .fill((starting ? Color.orange : Color.accentColor).opacity(0.14)))
+        .help(starting
+            ? "Waiting for Cloudflare tunnel address…"
+            : "Shared at \(tunnel.url)")
+    }
+}
 
 /// Card rows that put a site or proxy on the internet (`bird share`), and
 /// show its address while it is there.
@@ -373,10 +415,21 @@ struct ShareRows: View {
         if !state.running {
             return "Start Bird to share this site on the internet."
         }
-        guard let tunnel else { return "At a random address, through a Cloudflare tunnel." }
-        let who = tunnel.mail.isEmpty
-            ? "Anyone with the address can use the site."
-            : "Only \(tunnel.mail.joined(separator: ", ")) can use the site."
+        guard let tunnel else {
+            if let shareDomain = state.shareDomain, !shareDomain.isEmpty {
+                return "At https://<site>.\(shareDomain), through your Cloudflare tunnel."
+            }
+            return "At a random address, through a Cloudflare tunnel."
+        }
+        let accessMail = state.shareAccessMail ?? []
+        let who: String
+        if !tunnel.mail.isEmpty {
+            who = "Only \(tunnel.mail.joined(separator: ", ")) can use the site."
+        } else if state.isOnNamedDomain(tunnel), !accessMail.isEmpty {
+            who = "Only \(accessMail.joined(separator: ", ")) can use the site (Cloudflare Access)."
+        } else {
+            who = "Anyone with the address can use the site."
+        }
         guard tunnel.ready == false else { return who }
         return who + " The address shows here when it works."
     }

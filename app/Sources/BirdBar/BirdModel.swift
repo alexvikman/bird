@@ -26,14 +26,49 @@ struct BirdState: Decodable {
     let proxies: [Proxy]
     /// Who gets into shared sites (`bird share:mail`); empty is anyone.
     let shareMail: [String]
+    /// Own Cloudflare domain configured via `bird share:login`, if any.
+    let shareDomain: String?
+    /// Emails allowed by Cloudflare Access on `*.shareDomain`, if configured.
+    let shareAccessMail: [String]?
     /// Parked folders.
     let paths: [String]
 
     var running: Bool { daemon != nil }
 
+    /// Active shared tunnels, sorted by site name.
+    var activeTunnels: [Tunnel] {
+        (daemon?.tunnels ?? []).sorted {
+            $0.site.localizedStandardCompare($1.site) == .orderedAscending
+        }
+    }
+
     /// The tunnel of a site or proxy that is shared (`bird share`).
     func tunnel(_ name: String) -> Tunnel? {
         daemon?.tunnels?.first { $0.site == name }
+    }
+
+    /// Local domain for a shared tunnel's site or proxy name.
+    func domain(forTunnel siteName: String) -> String {
+        if let site = sites.first(where: { $0.name == siteName }) { return site.domain }
+        if let proxy = proxies.first(where: { $0.name == siteName }) { return proxy.domain }
+        return "\(siteName).\(tld)"
+    }
+
+    func isProxy(_ siteName: String) -> Bool {
+        proxies.contains { $0.name == siteName }
+    }
+
+    var sharedSiteCount: Int {
+        activeTunnels.filter { !isProxy($0.site) }.count
+    }
+
+    var sharedProxyCount: Int {
+        activeTunnels.filter { isProxy($0.site) }.count
+    }
+
+    func isOnNamedDomain(_ tunnel: Tunnel) -> Bool {
+        guard let shareDomain, !shareDomain.isEmpty else { return false }
+        return tunnel.url.hasSuffix(".\(shareDomain)")
     }
 }
 
@@ -51,7 +86,8 @@ struct Daemon: Decodable {
     let tunnels: [Tunnel]?
 }
 
-struct Tunnel: Decodable {
+struct Tunnel: Decodable, Identifiable, Equatable {
+    var id: String { site }
     let site: String
     let url: String
     /// Who gets in; empty is anyone.
@@ -641,11 +677,32 @@ final class BirdModel: ObservableObject {
         }
     }
 
-    func unshare(_ name: String) {
+    func unshare(_ name: String, fromMenu: Bool = false) {
         guard closing.insert(name).inserted else { return }
         userUnshared.insert(name)
-        perform(["unshare", "--", name]) {
+        perform(["unshare", "--", name], fromMenu: fromMenu) {
             self.closing.remove(name)
+        }
+    }
+
+    func unshareAll(fromMenu: Bool = false) {
+        let names = (state?.activeTunnels ?? []).map(\.site)
+        guard !names.isEmpty else { return }
+        let added = names.filter { closing.insert($0).inserted }
+        guard !added.isEmpty else { return }
+        userUnshared.formUnion(added)
+        perform(["unshare", "--all"], fromMenu: fromMenu) {
+            self.closing.subtract(added)
+        }
+    }
+
+    func selectShared(_ siteName: String) {
+        if state?.isProxy(siteName) == true {
+            pane = .proxies
+            selectedProxy = siteName
+        } else {
+            pane = .sites
+            selectedSite = siteName
         }
     }
 

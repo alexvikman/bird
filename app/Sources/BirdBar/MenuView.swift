@@ -21,6 +21,44 @@ struct MenuContent: View {
             Button("⚠︎ Show Last Error…") { show(model.pane) }
         }
 
+        if let state, !state.activeTunnels.isEmpty {
+            Divider()
+            let tunnels = state.activeTunnels
+            if tunnels.count == 1, let tunnel = tunnels.first {
+                let domain = state.domain(forTunnel: tunnel.site)
+                let starting = tunnel.ready == false
+                Text(starting ? "● Sharing \(domain) (Starting…)" : "● Sharing \(domain)")
+                if !starting {
+                    Button("Open Public URL") { model.open(tunnel.url) }
+                    Button("Copy Public URL") { model.copy(tunnel.url) }
+                }
+                Button("Stop Sharing \(domain)") {
+                    model.unshare(tunnel.site, fromMenu: true)
+                }
+                .disabled(model.isBusy || model.closing.contains(tunnel.site))
+            } else {
+                Text("● Sharing \(tunnels.count) sites")
+                ForEach(tunnels) { tunnel in
+                    let domain = state.domain(forTunnel: tunnel.site)
+                    let starting = tunnel.ready == false
+                    Menu(starting ? "\(domain) (Starting…)" : domain) {
+                        if !starting {
+                            Button("Open Public URL") { model.open(tunnel.url) }
+                            Button("Copy Public URL") { model.copy(tunnel.url) }
+                        }
+                        Button("Show in Bird…") { showShared(tunnel.site) }
+                        Divider()
+                        Button("Stop Sharing") {
+                            model.unshare(tunnel.site, fromMenu: true)
+                        }
+                        .disabled(model.isBusy || model.closing.contains(tunnel.site))
+                    }
+                }
+                Button("Stop All Sharing") { model.unshareAll(fromMenu: true) }
+                    .disabled(model.isBusy)
+            }
+        }
+
         Divider()
 
         Button("Open Bird…") { show(.sites) }
@@ -28,12 +66,14 @@ struct MenuContent: View {
         if let state, !state.sites.isEmpty || !state.proxies.isEmpty {
             Menu("Sites") {
                 ForEach(state.sites) { site in
-                    Button(site.domain) { model.open(site.url) }
+                    let shared = state.tunnel(site.name) != nil
+                    Button(shared ? "\(site.domain) · Shared" : site.domain) { model.open(site.url) }
                 }
                 if !state.proxies.isEmpty {
                     Divider()
                     ForEach(state.proxies) { proxy in
-                        Button(proxy.domain) { model.open(proxy.url) }
+                        let shared = state.tunnel(proxy.name) != nil
+                        Button(shared ? "\(proxy.domain) · Shared" : proxy.domain) { model.open(proxy.url) }
                     }
                 }
             }
@@ -120,6 +160,12 @@ struct MenuContent: View {
 
     private func show(_ pane: Pane) {
         model.pane = pane
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func showShared(_ siteName: String) {
+        model.selectShared(siteName)
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)
     }
