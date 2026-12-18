@@ -298,4 +298,226 @@ struct ProcessAndQueueTests {
         #expect(model.state?.activeTunnels.isEmpty == true)
         #expect(model.error == nil)
     }
+
+    @Test("Directory watcher burst during refresh does not show Cancelled error")
+    @MainActor
+    func watcherBurstDuringRefreshDoesNotReportCancelled() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bird-watch-\(UUID().uuidString)")
+        let phpDir = dir.appendingPathComponent("php")
+        try FileManager.default.createDirectory(at: phpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let delayFlag = dir.appendingPathComponent("slow")
+        let fakeBird = dir.appendingPathComponent("bird")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "state" ]; then
+          if [ -f "\(delayFlag.path)" ]; then
+            sleep 0.25
+          fi
+          cat <<'JSON'
+        {"bird_version":"0.4.25","bird_home":"\(dir.path)","log":"\(dir.path)/daemon.log","service_installed":true,"daemon":null,"tld":"test","php":null,"opcache":true,"xdebug":"off","php_versions":[],"php_memory_mb":null,"php_upload_mb":null,"php_available":null,"php_available_error":null,"sites":[],"proxies":[],"share_mail":[],"paths":[]}
+        JSON
+          exit 0
+        fi
+        exit 0
+        """
+        try script.write(to: fakeBird, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBird.path)
+
+        let model = BirdModel(bird: fakeBird, startBackground: false)
+        // Initial refresh registers watchers on dir/php.
+        await model.refresh()
+        #expect(model.error == nil)
+
+        // Make subsequent `bird state` calls slow enough to be in-flight when a second change arrives.
+        try "1".write(to: delayFlag, atomically: true, encoding: .utf8)
+
+        var observedErrors: [String] = []
+        let observer = Task { @MainActor in
+            for _ in 0..<80 {
+                if let err = model.error {
+                    observedErrors.append(err)
+                }
+                try? await Task.sleep(nanoseconds: 15_000_000)
+            }
+        }
+
+        // First file write triggers scheduleRefresh (300ms debounce).
+        try "a".write(to: phpDir.appendingPathComponent("a"), atomically: true, encoding: .utf8)
+        // Wait 380ms so the debounced refresh is now in-flight inside `bird state`.
+        try? await Task.sleep(nanoseconds: 380_000_000)
+        // Second file write triggers scheduleRefresh again while first refresh is in-flight.
+        try "b".write(to: phpDir.appendingPathComponent("b"), atomically: true, encoding: .utf8)
+
+        await observer.value
+        #expect(observedErrors.isEmpty, "Unexpected errors observed during watcher burst: \(observedErrors)")
+    }
+
+    @Test("Cancelling a view task calling refresh, loadAvailable or runDoctor does not surface Cancelled error")
+    @MainActor
+    func cancelledViewTasksDoNotSurfaceError() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bird-cancel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fakeBird = dir.appendingPathComponent("bird")
+        let script = """
+        #!/bin/sh
+        sleep 0.3
+        if [ "$1" = "doctor" ]; then
+          echo '[]'
+          exit 0
+        fi
+        cat <<'JSON'
+        {"bird_version":"0.4.25","bird_home":"\(dir.path)","log":"\(dir.path)/daemon.log","service_installed":true,"daemon":null,"tld":"test","php":null,"opcache":true,"xdebug":"off","php_versions":[],"php_memory_mb":null,"php_upload_mb":null,"php_available":[],"php_available_error":null,"sites":[],"proxies":[],"share_mail":[],"paths":[]}
+        JSON
+        exit 0
+        """
+        try script.write(to: fakeBird, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBird.path)
+
+        let model = BirdModel(bird: fakeBird, startBackground: false)
+
+        let t1 = Task { await model.refresh() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        t1.cancel()
+        await t1.value
+        #expect(model.error == nil, "refresh() set error on cancel: \(String(describing: model.error))")
+
+        let t2 = Task { await model.loadAvailable() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        t2.cancel()
+        await t2.value
+        #expect(model.availableError == nil, "loadAvailable() set availableError on cancel: \(String(describing: model.availableError))")
+
+        let t3 = Task { await model.runDoctor() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        t3.cancel()
+        await t3.value
+        #expect(model.error == nil, "runDoctor() set error on cancel: \(String(describing: model.error))")
+    }
+
+    @Test("Parses streamed PHP update progress lines")
+    func parsesPhpProgressLines() {
+        var progress = PhpTaskProgress(
+            action: .updateAll,
+            targets: ["8.4", "8.5"],
+            detail: "Checking available PHP builds…")
+        #expect(progress.title == "Updating PHP (2 versions)…")
+        #expect(progress.isUpdating("8.4"))
+        #expect(progress.isUpdating("8.5"))
+
+        let dl1 = progress.consume(line: "  ↓ PHP 8.4.27 cli  14.0/28.0 MB")
+        #expect(!dl1)
+        #expect(progress.currentMinor == "8.4")
+        #expect(progress.detail == "Downloading PHP 8.4.27 cli (14.0 / 28.0 MB)")
+        #expect(progress.fraction == 0.5)
+
+        let dl2 = progress.consume(line: "  ↓ PHP 8.4.27 cli (28.0 MB)")
+        #expect(!dl2)
+        #expect(progress.detail == "Downloaded PHP 8.4.27 cli (28.0 MB)")
+        #expect(progress.fraction == 1.0)
+
+        let ext = progress.consume(line: "  … Extracting PHP 8.4.27 cli")
+        #expect(!ext)
+        #expect(progress.detail == "Extracting PHP 8.4.27 cli…")
+        #expect(progress.fraction == nil)
+
+        let done84 = progress.consume(line: "✓ PHP 8.4.26 → 8.4.27")
+        #expect(done84)
+        #expect(progress.completed.contains("8.4"))
+        #expect(!progress.isUpdating("8.4"))
+        #expect(progress.isUpdating("8.5"))
+        #expect(progress.title == "Updating PHP (1 of 2)…")
+
+        let restart = progress.consume(line: "  … Restarting PHP")
+        #expect(!restart)
+        #expect(progress.detail == "Restarting PHP…")
+        #expect(progress.fraction == nil)
+    }
+
+    @Test("Streams live PHP update progress without spurious errors during file writes")
+    @MainActor
+    func streamsPhpUpdateProgressEndToEnd() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bird-php-progress-\(UUID().uuidString)")
+        let phpDir = dir.appendingPathComponent("php")
+        try FileManager.default.createDirectory(at: phpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let versionFile = dir.appendingPathComponent("version.txt")
+        try "8.4.26".write(to: versionFile, atomically: true, encoding: .utf8)
+
+        let fakeBird = dir.appendingPathComponent("bird")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "state" ]; then
+          VER=$(cat "\(versionFile.path)")
+          UPD='"8.4.27"'
+          if [ "$VER" = "8.4.27" ]; then
+            UPD='null'
+          fi
+          cat <<JSON
+        {"bird_version":"0.4.25","bird_home":"\(dir.path)","log":"\(dir.path)/daemon.log","service_installed":true,"daemon":null,"tld":"test","php":"8.4","opcache":true,"xdebug":"off","php_versions":[{"minor":"8.4","version":"$VER","source":"bird","xdebug":true,"memory_mb":512,"upload_mb":128,"memory_mb_override":null,"upload_mb_override":null,"update":$UPD}],"php_memory_mb":null,"php_upload_mb":null,"php_available":[{"minor":"8.4","version":"8.4.27"}],"php_available_error":null,"sites":[],"proxies":[],"share_mail":[],"paths":[]}
+        JSON
+          exit 0
+        fi
+        if [ "$1" = "php:update" ]; then
+          if [ "$BIRD_PROGRESS" != "1" ]; then
+            echo "missing BIRD_PROGRESS=1" >&2
+            exit 1
+          fi
+          echo "  ↓ PHP 8.4.27 cli  10.0/20.0 MB" >&2
+          printf 'step1' > "\(phpDir.path)/.manifest-seen"
+          sleep 0.15
+          echo "  … Extracting PHP 8.4.27 cli" >&2
+          printf 'step2' > "\(phpDir.path)/extract"
+          sleep 0.15
+          printf '8.4.27' > "\(versionFile.path)"
+          echo "✓ PHP 8.4.26 → 8.4.27"
+          echo "  … Restarting PHP" >&2
+          sleep 0.1
+          exit 0
+        fi
+        exit 0
+        """
+        try script.write(to: fakeBird, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBird.path)
+
+        let model = BirdModel(bird: fakeBird, startBackground: false)
+        await model.refresh()
+        await model.loadAvailable()
+        #expect(model.updates["8.4"] == "8.4.27")
+
+        // Stale error from earlier should be cleared when starting the update.
+        model.error = "Old stale error"
+
+        var sawDownloadProgress = false
+        var observedErrors: [String] = []
+
+        model.updateAllPhp()
+
+        for _ in 0..<80 {
+            if let err = model.error {
+                observedErrors.append(err)
+            }
+            if let p = model.phpProgress, p.fraction == 0.5 {
+                sawDownloadProgress = true
+            }
+            if !model.busy && model.phpProgress == nil && model.state?.phpVersions.first?.version == "8.4.27" {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        #expect(sawDownloadProgress)
+        #expect(observedErrors.isEmpty, "Unexpected errors during php:update: \(observedErrors)")
+        #expect(model.phpProgress == nil)
+        #expect(model.error == nil)
+        #expect(model.state?.phpVersions.first?.version == "8.4.27")
+        #expect(model.updates.isEmpty)
+    }
 }

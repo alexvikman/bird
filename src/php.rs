@@ -476,9 +476,11 @@ fn install_into(cfg: &Config, minor: &str, dir: &Path) -> Result<String> {
                 .with_context(|| format!("manifest lists PHP {full} but has no build for it"))?;
             std::fs::create_dir_all(&bin)?;
             let cli = download_verified(base, &build.cli, &format!("PHP {full} cli"))?;
+            progress_step(format!("Extracting PHP {full} cli"));
             extract_binary(&cli, "php", &bin.join("php"))?;
             extract_licenses(&cli, &dir.join("licenses"))?;
             let fpm = download_verified(base, &build.fpm, &format!("PHP {full} fpm"))?;
+            progress_step(format!("Extracting PHP {full} fpm"));
             extract_binary(&fpm, "php-fpm", &bin.join("php-fpm"))?;
             // Optional extensions (Xdebug) are installed but stay disabled.
             let modules = dir.join("modules");
@@ -486,6 +488,7 @@ fn install_into(cfg: &Config, minor: &str, dir: &Path) -> Result<String> {
                 std::fs::create_dir_all(&modules)?;
                 let archive = download_verified(base, asset, &format!("{ext} for PHP {full}"))?;
                 let so = format!("{ext}.so");
+                progress_step(format!("Extracting {ext} for PHP {full}"));
                 extract_binary(&archive, &so, &modules.join(&so))?;
             }
             (
@@ -504,6 +507,7 @@ fn install_into(cfg: &Config, minor: &str, dir: &Path) -> Result<String> {
             for (kind, binary) in [("cli", "php"), ("fpm", "php-fpm")] {
                 let url = format!("{base}/php-{full}-{kind}-{}.tar.gz", platform());
                 let archive = download(&url, &format!("PHP {full} {kind}"), MAX_DOWNLOAD)?;
+                progress_step(format!("Extracting PHP {full} {kind}"));
                 extract_binary(&archive, binary, &bin.join(binary))
                     .with_context(|| format!("could not extract {binary} from {url}"))?;
             }
@@ -868,6 +872,20 @@ pub fn remove(minor: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a caller (such as Bird.app) asked for newline-delimited progress
+/// lines on stderr even when stderr is not a TTY.
+pub(crate) fn stream_progress() -> bool {
+    std::env::var_os("BIRD_PROGRESS").is_some_and(|v| v == "1")
+}
+
+/// Prints a phase marker on stderr when `BIRD_PROGRESS=1` is set.
+pub(crate) fn progress_step(message: impl std::fmt::Display) {
+    if stream_progress() {
+        eprintln!("  … {message}");
+        std::io::stderr().flush().ok();
+    }
+}
+
 /// Downloads `url` into memory, at most `max` bytes: what the server says or
 /// sends never decides how much memory Bird takes.
 pub(crate) fn download(url: &str, label: &str, max: u64) -> Result<Vec<u8>> {
@@ -881,9 +899,20 @@ pub(crate) fn download(url: &str, label: &str, max: u64) -> Result<Vec<u8>> {
     if total.is_some_and(|t| t > max) {
         return Err(too_large());
     }
+    let streaming = stream_progress();
+    let tty = ui::is_tty();
+    let mb = |b: u64| b as f64 / 1_048_576.0;
+    if streaming {
+        match total {
+            Some(t) => eprintln!("  ↓ {label}  0.0/{:.1} MB", mb(t)),
+            None => eprintln!("  ↓ {label}  0.0 MB"),
+        }
+        std::io::stderr().flush().ok();
+    }
     let mut buf = Vec::with_capacity(total.unwrap_or(0) as usize);
     let mut chunk = vec![0u8; 256 * 1024];
     let mut last_shown = 0usize;
+    let step = if streaming { 512 * 1024 } else { 1 << 20 };
     loop {
         let n = resp.read(&mut chunk)?;
         if n == 0 {
@@ -893,24 +922,32 @@ pub(crate) fn download(url: &str, label: &str, max: u64) -> Result<Vec<u8>> {
             return Err(too_large());
         }
         buf.extend_from_slice(&chunk[..n]);
-        if ui::is_tty() && buf.len() - last_shown > 1 << 20 {
+        if (streaming || tty) && buf.len() - last_shown >= step {
             last_shown = buf.len();
-            let mb = |b: u64| b as f64 / 1_048_576.0;
-            match total {
-                Some(t) => eprint!(
-                    "\r  ↓ {label}  {:.1}/{:.1} MB ",
-                    mb(buf.len() as u64),
-                    mb(t)
-                ),
-                None => eprint!("\r  ↓ {label}  {:.1} MB ", mb(buf.len() as u64)),
+            if streaming {
+                match total {
+                    Some(t) => {
+                        eprintln!("  ↓ {label}  {:.1}/{:.1} MB", mb(buf.len() as u64), mb(t))
+                    }
+                    None => eprintln!("  ↓ {label}  {:.1} MB", mb(buf.len() as u64)),
+                }
+            } else {
+                match total {
+                    Some(t) => eprint!(
+                        "\r  ↓ {label}  {:.1}/{:.1} MB ",
+                        mb(buf.len() as u64),
+                        mb(t)
+                    ),
+                    None => eprint!("\r  ↓ {label}  {:.1} MB ", mb(buf.len() as u64)),
+                }
             }
             std::io::stderr().flush().ok();
         }
     }
-    if ui::is_tty() {
+    if tty && !streaming {
         eprint!("\r\x1b[2K");
     }
-    eprintln!("  ↓ {label} ({:.1} MB)", buf.len() as f64 / 1_048_576.0);
+    eprintln!("  ↓ {label} ({:.1} MB)", mb(buf.len() as u64));
     Ok(buf)
 }
 

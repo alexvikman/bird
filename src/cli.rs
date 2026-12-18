@@ -1661,6 +1661,7 @@ fn php_update(versions: &[String]) -> Result<()> {
     let remote = php::available_builds(&cfg)?;
     let installed = php::installed();
     let mut updated = Vec::new();
+    let mut failure = None;
     for v in targets {
         let Some(inst) = installed.iter().find(|i| i.minor == v) else {
             ui::warn(format!("PHP {v} is not installed"));
@@ -1671,30 +1672,39 @@ fn php_update(versions: &[String]) -> Result<()> {
         match remote.get(&v) {
             // Also replaces static-php builds from Bird 0.1, and rebuilds of the
             // same version (e.g. with more extensions).
-            Some(latest) if inst.outdated(latest, source) => {
-                let full = php::install(&cfg, &v)?;
-                if inst.source != source {
-                    ui::ok(format!(
-                        "PHP {current} ({}) → {full} ({source})",
-                        inst.source
-                    ));
-                } else if *current == full {
-                    ui::ok(format!("PHP {full}: installed the new build"));
-                } else {
-                    ui::ok(format!("PHP {current} → {full}"));
+            Some(latest) if inst.outdated(latest, source) => match php::install(&cfg, &v) {
+                Ok(full) => {
+                    if inst.source != source {
+                        ui::ok(format!(
+                            "PHP {current} ({}) → {full} ({source})",
+                            inst.source
+                        ));
+                    } else if *current == full {
+                        ui::ok(format!("PHP {full}: installed the new build"));
+                    } else {
+                        ui::ok(format!("PHP {current} → {full}"));
+                    }
+                    updated.push(v);
                 }
-                updated.push(v);
-            }
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            },
             Some(_) => ui::ok(format!("PHP {current} is up to date")),
             None => ui::warn(format!("PHP {v} is not available from {}", cfg.php_mirror)),
         }
     }
     if !updated.is_empty() && control::is_running() {
+        php::progress_step("Restarting PHP");
         for v in &updated {
             let _ = control::send(json!({"cmd": "restart-php", "version": v}));
         }
     }
-    Ok(())
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn php_remove(version: &str) -> Result<()> {

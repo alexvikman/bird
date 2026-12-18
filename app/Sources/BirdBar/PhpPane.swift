@@ -34,15 +34,17 @@ struct PhpPane: View {
     }
 
     private var actions: [HeaderAction] {
-        guard !model.updates.isEmpty else { return [] }
+        let updatingAll = model.phpProgress?.action == .updateAll
+        guard updatingAll || !model.updates.isEmpty else { return [] }
         return [
             HeaderAction(
-                title: "Update All", icon: "arrow.down.circle",
-                help: "Install every PHP update", prominent: true, disabled: model.isBusy
+                title: updatingAll ? "Updating…" : "Update All",
+                icon: "arrow.down.circle",
+                help: "Install every PHP update",
+                prominent: true,
+                disabled: model.isBusy
             ) {
-                model.perform(
-                    ["php:update"], activity: "Updating PHP…", timeout: nil,
-                    then: { await model.loadAvailable() })
+                model.updateAllPhp()
             },
         ]
     }
@@ -52,20 +54,26 @@ struct PhpPane: View {
             await model.refresh()
             await model.loadAvailable()
         }) {
-            ListDetail {
-                list
-            } detail: {
-                if let row = rows.first(where: { $0.id == model.selectedPhp }) {
-                    if let installed = row.installed {
-                        PhpDetail(
-                            model: model, state: state, php: installed, update: model.updates[row.minor]
-                        ) { ui.removeCandidate = row.minor }
-                            .id(row.id)
+            VStack(spacing: 0) {
+                if let progress = model.phpProgress {
+                    PhpProgressBanner(progress: progress)
+                    Divider()
+                }
+                ListDetail {
+                    list
+                } detail: {
+                    if let row = rows.first(where: { $0.id == model.selectedPhp }) {
+                        if let installed = row.installed {
+                            PhpDetail(
+                                model: model, state: state, php: installed, update: model.updates[row.minor]
+                            ) { ui.removeCandidate = row.minor }
+                                .id(row.id)
+                        } else {
+                            missing(row)
+                        }
                     } else {
-                        missing(row)
+                        PhpShared(model: model, state: state)
                     }
-                } else {
-                    PhpShared(model: model, state: state)
                 }
             }
         }
@@ -78,10 +86,7 @@ struct PhpPane: View {
             presenting: ui.removeCandidate
         ) { minor in
             Button("Remove", role: .destructive) {
-                model.perform(["php:remove", minor], activity: "Removing PHP \(minor)…") {
-                    model.clearPhpUpdate(for: minor)
-                    await model.loadAvailable()
-                }
+                model.removePhp(minor)
             }
         } message: { minor in
             let users = state.sites.filter { $0.php == minor }.map(\.domain)
@@ -114,7 +119,8 @@ struct PhpPane: View {
                     if let php = row.installed {
                         PhpInstalledRow(
                             php: php, isGlobal: state.php == php.minor, inUse: state.usesPool(php.minor),
-                            update: model.updates[php.minor]
+                            update: model.updates[php.minor],
+                            progress: model.phpProgress
                         )
                         .paneRow()
                         .tag(row.id)
@@ -125,10 +131,20 @@ struct PhpPane: View {
             if !others.isEmpty {
                 GroupLabel(title: "Not installed").paneLabel()
                 ForEach(others) { row in
-                    Text("PHP \(row.minor)")
-                        .foregroundStyle(.secondary)
-                        .paneRow()
-                        .tag(row.id)
+                    let installing = model.phpProgress?.isInstalling(row.minor) == true
+                    HStack(spacing: 8) {
+                        Text("PHP \(row.minor)")
+                            .foregroundStyle(installing ? .primary : .secondary)
+                        Spacer(minLength: 4)
+                        if installing {
+                            ProgressView().controlSize(.mini)
+                            Text("Installing…")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .paneRow()
+                    .tag(row.id)
                 }
             } else if model.loadingAvailable && model.available == nil {
                 GroupLabel(title: "Not installed").paneLabel()
@@ -158,18 +174,47 @@ struct PhpPane: View {
     }
 
     private func missing(_ row: PhpRow) -> some View {
-        EmptyPane(
+        let installing = model.phpProgress?.isInstalling(row.minor) == true
+        return EmptyPane(
             icon: Pane.php.icon, title: "PHP \(row.minor) is not installed",
             text: "Sites can use it as soon as it is installed. The global version stays as it is."
         ) {
-            Button(row.latest.map { "Install \($0)" } ?? "Install") {
-                model.perform(
-                    ["php:install", row.minor], activity: "Installing PHP \(row.minor)…", timeout: nil,
-                    then: { await model.loadAvailable() })
+            Button(installing ? "Installing…" : (row.latest.map { "Install \($0)" } ?? "Install")) {
+                model.installPhp(row.minor)
             }
             .buttonStyle(.borderedProminent)
             .disabled(model.isBusy)
         }
+    }
+}
+
+private struct PhpProgressBanner: View {
+    let progress: PhpTaskProgress
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(progress.title)
+                    .font(.callout.weight(.semibold))
+                Spacer(minLength: 12)
+                Text(progress.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if let fraction = progress.fraction {
+                ProgressView(value: fraction)
+                    .progressViewStyle(.linear)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+            }
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 16)
+        .background(Color.accentColor.opacity(0.08))
     }
 }
 
@@ -185,6 +230,7 @@ private struct PhpInstalledRow: View {
     let isGlobal: Bool
     let inUse: Bool
     let update: String?
+    let progress: PhpTaskProgress?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -198,7 +244,30 @@ private struct PhpInstalledRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
-            if let update {
+            if progress?.isUpdating(php.minor) == true {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("Updating…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                }
+            } else if progress?.isRemoving(php.minor) == true {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("Removing…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            } else if progress?.completed.contains(php.minor) == true {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.green)
+                    Text("Updated")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.green)
+                }
+            } else if let update {
                 // The same version again is a new build of it (other
                 // extensions or fixes in Bird's build).
                 Text(update == php.version ? "New build" : "↑ \(update)")
@@ -220,16 +289,20 @@ private struct PhpDetail: View {
 
     private var isGlobal: Bool { state.php == php.minor }
     private var users: [Site] { state.sites.filter { $0.php == php.minor } }
+    private var isUpdating: Bool { model.phpProgress?.isUpdating(php.minor) == true }
+    private var isRemoving: Bool { model.phpProgress?.isRemoving(php.minor) == true }
 
     var body: some View {
         DetailPage(title: "PHP \(php.minor)", tag: isGlobal ? "Global" : nil) {
             Text(status)
         } actions: {
-            if let update {
+            if isUpdating {
+                Button("Updating…") {}
+                    .buttonStyle(.borderedProminent)
+                    .disabled(true)
+            } else if let update {
                 Button(update == php.version ? "Update Build" : "Update to \(update)") {
-                    model.perform(
-                        ["php:update", php.minor], activity: "Updating PHP \(php.minor)…", timeout: nil,
-                        then: { await model.loadAvailable() })
+                    model.updatePhp(php.minor)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(model.isBusy)
@@ -285,7 +358,11 @@ private struct PhpDetail: View {
         var parts = [php.version]
         if php.source != "bird" { parts.append("installed from \(php.source)") }
         if state.usesPool(php.minor) { parts.append("in use") }
-        if let update {
+        if isUpdating {
+            parts.append("updating…")
+        } else if isRemoving {
+            parts.append("removing…")
+        } else if let update {
             parts.append(update == php.version ? "new build available" : "\(update) available")
         } else if model.available != nil {
             parts.append("up to date")

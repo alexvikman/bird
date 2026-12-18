@@ -149,6 +149,139 @@ struct Proxy: Decodable, Identifiable {
     let secure: Bool
 }
 
+/// Live progress of an active PHP install, update, or remove command.
+struct PhpTaskProgress: Equatable {
+    enum Action: Equatable {
+        case updateAll
+        case update(String)
+        case install(String)
+        case remove(String)
+    }
+
+    let action: Action
+    /// Minor versions targeted by this operation (e.g. `["8.4", "8.5"]`).
+    let targets: Set<String>
+    /// Minor versions already finished (parsed from `✓ ...` output lines).
+    var completed: Set<String> = []
+    /// Minor version currently being downloaded or extracted, if known.
+    var currentMinor: String?
+    /// Human-readable description of the current step.
+    var detail: String
+    /// 0...1 download progress when total size is known; nil for indeterminate.
+    var fraction: Double?
+
+    var title: String {
+        switch action {
+        case .updateAll:
+            if targets.count > 1 {
+                let done = completed.intersection(targets).count
+                return done > 0 ? "Updating PHP (\(done) of \(targets.count))…" : "Updating PHP (\(targets.count) versions)…"
+            }
+            return "Updating PHP…"
+        case .update(let minor): return "Updating PHP \(minor)…"
+        case .install(let minor): return "Installing PHP \(minor)…"
+        case .remove(let minor): return "Removing PHP \(minor)…"
+        }
+    }
+
+    func isUpdating(_ minor: String) -> Bool {
+        switch action {
+        case .updateAll, .update:
+            return targets.contains(minor) && !completed.contains(minor)
+        case .install, .remove:
+            return false
+        }
+    }
+
+    func isInstalling(_ minor: String) -> Bool {
+        action == .install(minor) && !completed.contains(minor)
+    }
+
+    func isRemoving(_ minor: String) -> Bool {
+        action == .remove(minor) && !completed.contains(minor)
+    }
+
+    /// Updates progress state from a single stdout/stderr line printed by `bird`.
+    /// Returns true if a PHP version just finished updating or installing.
+    @discardableResult
+    mutating func consume(line raw: String) -> Bool {
+        let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return false }
+
+        if let minor = Self.extractMinor(from: line) {
+            currentMinor = minor
+        }
+
+        if line.hasPrefix("↓ ") {
+            let body = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            // Live download progress: `PHP 8.4.27 cli  12.0/28.4 MB` or `PHP 8.4.27 cli  12.0 MB`
+            if let parsed = Self.parseDownloadProgress(body) {
+                detail = "Downloading \(parsed.label) (\(parsed.sizeText))"
+                fraction = parsed.fraction
+            } else {
+                // Completed archive line: `PHP 8.4.27 cli (28.4 MB)`
+                detail = "Downloaded \(body)"
+                fraction = 1.0
+            }
+            return false
+        }
+
+        if line.hasPrefix("… ") {
+            let body = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            detail = body.hasSuffix("…") ? body : "\(body)…"
+            fraction = nil
+            return false
+        }
+
+        if line.hasPrefix("✓ ") {
+            let body = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            detail = body
+            fraction = nil
+            if let minor = Self.extractMinor(from: body) {
+                let inserted = completed.insert(minor).inserted
+                return inserted
+            }
+            return false
+        }
+
+        return false
+    }
+
+    /// Extracts a `major.minor` PHP version like `"8.4"` from a line containing `PHP 8.4.27` or `PHP 8.4`.
+    static func extractMinor(from text: String) -> String? {
+        guard let range = text.range(of: #"PHP\s+(\d+\.\d+)"#, options: .regularExpression) else {
+            return nil
+        }
+        let match = text[range]
+        guard let numRange = match.range(of: #"\d+\.\d+"#, options: .regularExpression) else {
+            return nil
+        }
+        return String(match[numRange])
+    }
+
+    private static func parseDownloadProgress(_ body: String) -> (label: String, sizeText: String, fraction: Double?)? {
+        // Match `<label>  <cur>/<total> MB`
+        if let range = body.range(of: #"\s+(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)\s*MB$"#, options: .regularExpression) {
+            let label = body[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            let tail = String(body[range]).trimmingCharacters(in: .whitespaces)
+            let nums = tail.replacingOccurrences(of: "MB", with: "")
+                .trimmingCharacters(in: .whitespaces)
+                .split(separator: "/")
+            if nums.count == 2, let cur = Double(nums[0]), let total = Double(nums[1]), total > 0 {
+                let frac = min(1.0, max(0.0, cur / total))
+                return (label, "\(nums[0]) / \(nums[1]) MB", frac)
+            }
+        }
+        // Match `<label>  <cur> MB` (unknown total size)
+        if let range = body.range(of: #"\s+(\d+(?:\.\d+)?)\s*MB$"#, options: .regularExpression) {
+            let label = body[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            let tail = String(body[range]).trimmingCharacters(in: .whitespaces)
+            return (label, tail, nil)
+        }
+        return nil
+    }
+}
+
 /// `bird self-update --check --json`
 struct UpdateInfo: Decodable {
     let current: String
@@ -278,6 +411,8 @@ final class BirdModel: ObservableObject {
     @Published private(set) var busy = false
     /// What a slow command is doing, e.g. "Installing PHP 8.2…".
     @Published private(set) var activity: String?
+    /// Detailed progress while installing, updating, or removing PHP versions.
+    @Published private(set) var phpProgress: PhpTaskProgress?
     /// Sites whose tunnel is opening or closing, which takes some seconds.
     @Published private(set) var opening: Set<String> = []
     @Published private(set) var closing: Set<String> = []
@@ -324,8 +459,9 @@ final class BirdModel: ObservableObject {
     static let plist = "/Library/LaunchDaemons/dev.bird.daemon.plist"
 
     /// Timeouts for CLI calls so a wedged daemon or stalled network cannot
-    /// lock refresh/check guards permanently.
-    nonisolated static let stateTimeout: TimeInterval = 15
+    /// lock refresh/check guards permanently. `stateTimeout` exceeds the
+    /// daemon control socket timeout (15s) so `bird state` degrades cleanly.
+    nonisolated static let stateTimeout: TimeInterval = 20
     nonisolated static let networkTimeout: TimeInterval = 30
     nonisolated static let defaultCommandTimeout: TimeInterval = 60
 
@@ -374,9 +510,11 @@ final class BirdModel: ObservableObject {
     /// Started to render an image and exit (see `Snapshot`).
     private static let isSnapshot = CommandLine.arguments.contains { $0.hasPrefix("--snapshot") }
 
-    private var refreshing = false
+    private var refreshTask: Task<Void, Never>?
     private var refreshQueued = false
+    private var doctorTask: Task<Void, Never>?
     private var doctorQueued = false
+    private var availableTask: Task<Void, Never>?
     private var availableQueued = false
     private var lastStateData: Data?
     /// Tracks active shared sites to notice if `cloudflared` dies unexpectedly.
@@ -387,6 +525,8 @@ final class BirdModel: ObservableObject {
     /// which a successful refresh clears. Any other error (a failed command:
     /// perform() refreshes right after setting it) stays until dismissed.
     private var refreshError: String?
+    /// Error banner set by `loadAvailableOnce()`, cleared once it succeeds.
+    private var availableBannerError: String?
 
     // Serial command queue so two mutating `bird` commands never race on
     // config.toml or clobber each other's `busy` and `activity` state.
@@ -395,9 +535,14 @@ final class BirdModel: ObservableObject {
         let activity: String?
         let cwd: URL?
         let timeout: TimeInterval?
+        let extraEnv: [String: String]
         let fromMenu: Bool
         let reportError: Bool
+        let onStart: (@MainActor () -> Void)?
+        let onLine: (@Sendable (String) -> Void)?
+        let beforeRefresh: (@MainActor () -> Void)?
         let then: (() async -> Void)?
+        let onFinish: (@MainActor () -> Void)?
         let completion: ((Result) -> Void)?
     }
 
@@ -445,17 +590,25 @@ final class BirdModel: ObservableObject {
     }
 
     func refresh() async {
-        if refreshing {
+        if let existing = refreshTask {
             refreshQueued = true
+            await existing.value
             return
         }
-        refreshing = true
-        defer { refreshing = false }
-        repeat {
-            refreshQueued = false
-            await refreshOnce()
-        } while refreshQueued
-        watchDirectories()
+        // Run in a model-owned Task so caller cancellation (e.g. a SwiftUI
+        // `.task` disappearing or a debounced file-watcher restart) never
+        // kills `bird state` mid-flight and surfaces a spurious "Cancelled" error.
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.refreshTask = nil }
+            repeat {
+                self.refreshQueued = false
+                await self.refreshOnce()
+            } while self.refreshQueued
+            self.watchDirectories()
+        }
+        refreshTask = task
+        await task.value
     }
 
     private func refreshFailed(_ message: String) {
@@ -483,6 +636,7 @@ final class BirdModel: ObservableObject {
         }
         notInstalled = false
         let result = await Self.run(bird, ["state"], timeout: Self.stateTimeout)
+        if result.cancelled { return }
         guard result.status == 0, let data = result.out.data(using: .utf8) else {
             let message = result.err.trimmingCharacters(in: .whitespacesAndNewlines)
             refreshFailed(message.isEmpty ? "`bird state` failed" : message)
@@ -571,6 +725,7 @@ final class BirdModel: ObservableObject {
         pendingRefresh = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
+            self?.pendingRefresh = nil
             await self?.refresh()
         }
     }
@@ -597,9 +752,14 @@ final class BirdModel: ObservableObject {
             activity: activity,
             cwd: cwd,
             timeout: timeout,
+            extraEnv: [:],
             fromMenu: fromMenu,
             reportError: true,
+            onStart: nil,
+            onLine: nil,
+            beforeRefresh: nil,
             then: then,
+            onFinish: nil,
             completion: nil))
     }
 
@@ -620,47 +780,73 @@ final class BirdModel: ObservableObject {
                 activity: activity,
                 cwd: cwd,
                 timeout: timeout,
+                extraEnv: [:],
                 fromMenu: fromMenu,
                 reportError: reportError,
+                onStart: nil,
+                onLine: nil,
+                beforeRefresh: nil,
                 then: then,
+                onFinish: nil,
                 completion: { continuation.resume(returning: $0) }))
         }
     }
 
-    private func enqueue(_ command: QueuedCommand) {
-        commandQueue.append(command)
-        guard !runningCommand else { return }
-        runningCommand = true
+    private func beginCommand(_ cmd: QueuedCommand) {
+        currentCommandActivity = cmd.activity
+        if cmd.reportError {
+            error = nil
+            refreshError = nil
+            availableBannerError = nil
+        }
+        cmd.onStart?()
         syncBusyState()
-        Task { await drainCommandQueue() }
     }
 
-    private func drainCommandQueue() async {
+    private func enqueue(_ command: QueuedCommand) {
+        guard !runningCommand else {
+            commandQueue.append(command)
+            return
+        }
+        runningCommand = true
+        beginCommand(command)
+        Task { await drainCommandQueue(startingWith: command) }
+    }
+
+    private func drainCommandQueue(startingWith first: QueuedCommand) async {
         defer {
             currentCommandActivity = nil
             runningCommand = false
             syncBusyState()
         }
+        await executeCommand(first)
         while !commandQueue.isEmpty {
             let cmd = commandQueue.removeFirst()
-            currentCommandActivity = cmd.activity
-            syncBusyState()
-            let result = await Self.run(bird, cmd.args, cwd: cmd.cwd, timeout: cmd.timeout)
-            if result.status != 0 {
-                let message = Self.commandErrorMessage(result, args: cmd.args)
-                if cmd.reportError {
-                    error = message
-                    if cmd.fromMenu && !mainWindowOpen {
-                        showMenuErrorAlert(message)
-                    }
-                }
-            } else if cmd.reportError {
-                error = nil
-            }
-            await refresh()
-            await cmd.then?()
-            cmd.completion?(result)
+            beginCommand(cmd)
+            await executeCommand(cmd)
         }
+    }
+
+    private func executeCommand(_ cmd: QueuedCommand) async {
+        let result = await Self.run(
+            bird, cmd.args, cwd: cmd.cwd, timeout: cmd.timeout,
+            extraEnv: cmd.extraEnv, onLine: cmd.onLine)
+        if result.status != 0 {
+            let message = Self.commandErrorMessage(result, args: cmd.args)
+            if cmd.reportError {
+                error = message
+                if cmd.fromMenu && !mainWindowOpen {
+                    showMenuErrorAlert(message)
+                }
+            }
+        } else if cmd.reportError {
+            error = nil
+        }
+        cmd.beforeRefresh?()
+        await refresh()
+        await cmd.then?()
+        cmd.onFinish?()
+        cmd.completion?(result)
     }
 
     static func commandErrorMessage(_ result: Result, args: [String]) -> String {
@@ -710,23 +896,138 @@ final class BirdModel: ObservableObject {
         updates.removeValue(forKey: minor)
     }
 
+    func updateAllPhp() {
+        let targets = Set(updates.keys)
+        runPhpOperation(
+            args: ["php:update"],
+            action: .updateAll,
+            targets: targets,
+            initialDetail: "Checking available PHP builds…",
+            activity: "Updating PHP…",
+            timeout: nil,
+            streamProgress: true)
+    }
+
+    func updatePhp(_ minor: String) {
+        runPhpOperation(
+            args: ["php:update", minor],
+            action: .update(minor),
+            targets: [minor],
+            initialDetail: "Checking available builds for PHP \(minor)…",
+            activity: "Updating PHP \(minor)…",
+            timeout: nil,
+            streamProgress: true)
+    }
+
+    func installPhp(_ minor: String) {
+        runPhpOperation(
+            args: ["php:install", minor],
+            action: .install(minor),
+            targets: [minor],
+            initialDetail: "Checking available builds for PHP \(minor)…",
+            activity: "Installing PHP \(minor)…",
+            timeout: nil,
+            streamProgress: true)
+    }
+
+    func removePhp(_ minor: String) {
+        runPhpOperation(
+            args: ["php:remove", minor],
+            action: .remove(minor),
+            targets: [minor],
+            initialDetail: "Removing PHP \(minor)…",
+            activity: "Removing PHP \(minor)…",
+            timeout: Self.defaultCommandTimeout,
+            streamProgress: false,
+            afterCommand: { [weak self] in
+                self?.clearPhpUpdate(for: minor)
+            })
+    }
+
+    private func runPhpOperation(
+        args: [String],
+        action: PhpTaskProgress.Action,
+        targets: Set<String>,
+        initialDetail: String,
+        activity: String,
+        timeout: TimeInterval?,
+        streamProgress: Bool,
+        afterCommand: (@MainActor () -> Void)? = nil
+    ) {
+        let lineHandler: (@Sendable (String) -> Void)?
+        if streamProgress {
+            lineHandler = { [weak self] line in
+                Task { @MainActor in
+                    guard let self, var progress = self.phpProgress else { return }
+                    let versionFinished = progress.consume(line: line)
+                    self.phpProgress = progress
+                    if versionFinished {
+                        await self.refresh()
+                    }
+                }
+            }
+        } else {
+            lineHandler = nil
+        }
+
+        enqueue(QueuedCommand(
+            args: args,
+            activity: activity,
+            cwd: nil,
+            timeout: timeout,
+            extraEnv: streamProgress ? ["BIRD_PROGRESS": "1"] : [:],
+            fromMenu: false,
+            reportError: true,
+            onStart: { [weak self] in
+                self?.phpProgress = PhpTaskProgress(
+                    action: action,
+                    targets: targets,
+                    detail: initialDetail)
+            },
+            onLine: lineHandler,
+            beforeRefresh: { [weak self] in
+                guard let self, var progress = self.phpProgress else { return }
+                progress.detail = "Refreshing PHP versions…"
+                progress.fraction = nil
+                self.phpProgress = progress
+            },
+            then: { [weak self] in
+                afterCommand?()
+                await self?.loadAvailable()
+            },
+            onFinish: { [weak self] in
+                self?.phpProgress = nil
+            },
+            completion: nil))
+    }
+
     /// Loads the downloadable PHP versions and pending updates.
     func loadAvailable() async {
-        if loadingAvailable {
+        if let existing = availableTask {
             availableQueued = true
+            await existing.value
             return
         }
-        loadingAvailable = true
-        defer { loadingAvailable = false }
-        repeat {
-            availableQueued = false
-            await loadAvailableOnce()
-        } while availableQueued
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.loadingAvailable = true
+            defer {
+                self.loadingAvailable = false
+                self.availableTask = nil
+            }
+            repeat {
+                self.availableQueued = false
+                await self.loadAvailableOnce()
+            } while self.availableQueued
+        }
+        availableTask = task
+        await task.value
     }
 
     private func loadAvailableOnce() async {
         guard !notInstalled else { return }
         let result = await Self.run(bird, ["state", "--available"], timeout: Self.networkTimeout)
+        if result.cancelled { return }
         guard result.status == 0, let data = result.out.data(using: .utf8) else {
             let message = result.err.trimmingCharacters(in: .whitespacesAndNewlines)
             availableError = message.isEmpty ? "Could not load available PHP versions." : message
@@ -740,7 +1041,12 @@ final class BirdModel: ObservableObject {
         }
         availableError = full.phpAvailableError
         if let err = full.phpAvailableError {
-            error = "Could not load available PHP versions: \(err)"
+            let message = "Could not load available PHP versions: \(err)"
+            error = message
+            availableBannerError = message
+        } else if let own = availableBannerError {
+            if error == own { error = nil }
+            availableBannerError = nil
         }
         available = full.phpAvailable
         updates = Dictionary(uniqueKeysWithValues: full.phpVersions.compactMap { v in
@@ -750,21 +1056,31 @@ final class BirdModel: ObservableObject {
 
     func runDoctor() async {
         guard !notInstalled else { return }
-        if loadingDoctor {
+        if let existing = doctorTask {
             doctorQueued = true
+            await existing.value
             return
         }
-        loadingDoctor = true
-        defer { loadingDoctor = false }
-        repeat {
-            doctorQueued = false
-            await runDoctorOnce()
-        } while doctorQueued
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.loadingDoctor = true
+            defer {
+                self.loadingDoctor = false
+                self.doctorTask = nil
+            }
+            repeat {
+                self.doctorQueued = false
+                await self.runDoctorOnce()
+            } while self.doctorQueued
+        }
+        doctorTask = task
+        await task.value
     }
 
     private func runDoctorOnce() async {
         guard !notInstalled else { return }
         let result = await Self.run(bird, ["doctor", "--json"], timeout: Self.networkTimeout)
+        if result.cancelled { return }
         if result.status == 0,
            let checks = try? JSONDecoder().decode([DoctorCheck].self, from: Data(result.out.utf8))
         {
@@ -1289,12 +1605,14 @@ final class BirdModel: ObservableObject {
         let out: String
         let err: String
         let timedOut: Bool
+        let cancelled: Bool
 
-        init(status: Int32, out: String, err: String, timedOut: Bool = false) {
+        init(status: Int32, out: String, err: String, timedOut: Bool = false, cancelled: Bool = false) {
             self.status = status
             self.out = out
             self.err = err
             self.timedOut = timedOut
+            self.cancelled = cancelled
         }
     }
 
@@ -1302,7 +1620,9 @@ final class BirdModel: ObservableObject {
         _ executable: URL,
         _ args: [String],
         cwd: URL? = nil,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        extraEnv: [String: String] = [:],
+        onLine: (@Sendable (String) -> Void)? = nil
     ) async -> Result {
         final class RunState: @unchecked Sendable {
             let lock = NSLock()
@@ -1310,9 +1630,12 @@ final class BirdModel: ObservableObject {
             var errData = Data()
             var timedOut = false
             var cancelled = false
+            var processExited = false
+            var terminationStatus: Int32 = 0
             var finished = false
             var timeoutItem: DispatchWorkItem?
             var killItem: DispatchWorkItem?
+            var finishHook: (@Sendable () -> Void)?
             let process = Process()
         }
 
@@ -1329,6 +1652,9 @@ final class BirdModel: ObservableObject {
         // NO_COLOR: plain text in error messages shown in the menu.
         var env = ProcessInfo.processInfo.environment
         env["NO_COLOR"] = "1"
+        for (k, v) in extraEnv {
+            env[k] = v
+        }
         process.environment = env
 
         let terminate: @Sendable (Bool) -> Void = { isTimeout in
@@ -1342,9 +1668,16 @@ final class BirdModel: ObservableObject {
             } else {
                 state.cancelled = true
             }
+            let exited = state.processExited
+            let finishHook = state.finishHook
             let running = process.isRunning
             let pid = process.processIdentifier
             state.lock.unlock()
+            if exited {
+                // Process already exited (e.g. a grandchild kept a pipe open); stop waiting.
+                finishHook?()
+                return
+            }
             guard running else { return }
             process.terminate()
             let kill = DispatchWorkItem {
@@ -1365,61 +1698,24 @@ final class BirdModel: ObservableObject {
             await withCheckedContinuation { continuation in
                 let outHandle = outPipe.fileHandleForReading
                 let errHandle = errPipe.fileHandleForReading
+                let group = DispatchGroup()
 
-                outHandle.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if chunk.isEmpty {
-                        handle.readabilityHandler = nil
-                        return
-                    }
-                    state.lock.lock()
-                    state.outData.append(chunk)
-                    state.lock.unlock()
-                }
-
-                errHandle.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if chunk.isEmpty {
-                        handle.readabilityHandler = nil
-                        return
-                    }
-                    state.lock.lock()
-                    state.errData.append(chunk)
-                    state.lock.unlock()
-                }
-
-                process.terminationHandler = { finishedProcess in
-                    outHandle.readabilityHandler = nil
-                    errHandle.readabilityHandler = nil
-
-                    state.lock.lock()
-                    let aborted = state.timedOut || state.cancelled
-                    state.lock.unlock()
-
-                    // On normal exit, drain any final buffered bytes; on timeout
-                    // or cancellation, skip blocking read in case a grandchild kept
-                    // the pipe open.
-                    let tailOut = aborted ? Data() : outHandle.readDataToEndOfFile()
-                    let tailErr = aborted ? Data() : errHandle.readDataToEndOfFile()
-
+                let finish: @Sendable () -> Void = {
                     state.lock.lock()
                     if state.finished {
                         state.lock.unlock()
                         return
                     }
                     state.finished = true
+                    state.finishHook = nil
                     state.timeoutItem?.cancel()
                     state.killItem?.cancel()
-                    state.outData.append(tailOut)
-                    state.errData.append(tailErr)
                     let out = String(decoding: state.outData, as: UTF8.self)
                     var err = String(decoding: state.errData, as: UTF8.self)
                     let timedOut = state.timedOut
                     let cancelled = state.cancelled
+                    let status = state.terminationStatus
                     state.lock.unlock()
-
-                    try? outHandle.close()
-                    try? errHandle.close()
 
                     if timedOut {
                         let cmd = ([executable.lastPathComponent] + args).joined(separator: " ")
@@ -1429,28 +1725,43 @@ final class BirdModel: ObservableObject {
                             : "\(err.trimmingCharacters(in: .whitespacesAndNewlines))\n\(note)"
                         continuation.resume(returning: Result(status: -2, out: out, err: err, timedOut: true))
                     } else if cancelled {
-                        continuation.resume(returning: Result(status: -3, out: out, err: "Cancelled"))
+                        continuation.resume(returning: Result(status: -3, out: out, err: "Cancelled", cancelled: true))
                     } else {
-                        continuation.resume(returning: Result(
-                            status: finishedProcess.terminationStatus,
-                            out: out,
-                            err: err))
+                        continuation.resume(returning: Result(status: status, out: out, err: err))
                     }
                 }
 
                 state.lock.lock()
+                state.finishHook = finish
                 let alreadyCancelled = state.cancelled
                 state.lock.unlock()
                 if alreadyCancelled {
-                    outHandle.readabilityHandler = nil
-                    errHandle.readabilityHandler = nil
-                    state.lock.lock()
-                    state.finished = true
-                    state.lock.unlock()
                     try? outHandle.close()
                     try? errHandle.close()
-                    continuation.resume(returning: Result(status: -3, out: "", err: "Cancelled"))
+                    finish()
                     return
+                }
+
+                // Enter before process.run() so group.notify in terminationHandler
+                // always waits for both pipe readers to reach EOF on normal exit.
+                group.enter()
+                group.enter()
+
+                process.terminationHandler = { finishedProcess in
+                    state.lock.lock()
+                    state.processExited = true
+                    state.terminationStatus = finishedProcess.terminationStatus
+                    let aborted = state.timedOut || state.cancelled
+                    state.lock.unlock()
+
+                    if aborted {
+                        // Skip waiting on pipes in case a grandchild kept them open.
+                        finish()
+                    } else {
+                        group.notify(queue: DispatchQueue.global(qos: .utility)) {
+                            finish()
+                        }
+                    }
                 }
 
                 if let timeout {
@@ -1464,16 +1775,64 @@ final class BirdModel: ObservableObject {
                 do {
                     try process.run()
                 } catch {
-                    outHandle.readabilityHandler = nil
-                    errHandle.readabilityHandler = nil
+                    group.leave()
+                    group.leave()
+                    try? outHandle.close()
+                    try? errHandle.close()
                     state.lock.lock()
                     state.finished = true
+                    state.finishHook = nil
                     state.timeoutItem?.cancel()
                     state.killItem?.cancel()
                     state.lock.unlock()
-                    try? outHandle.close()
-                    try? errHandle.close()
                     continuation.resume(returning: Result(status: -1, out: "", err: error.localizedDescription))
+                    return
+                }
+
+                func startReader(_ handle: FileHandle, isError: Bool) {
+                    DispatchQueue.global(qos: .utility).async {
+                        defer {
+                            try? handle.close()
+                            group.leave()
+                        }
+                        var lineBuffer = Data()
+                        while true {
+                            let chunk = handle.availableData
+                            if chunk.isEmpty { break }
+                            state.lock.lock()
+                            if isError {
+                                state.errData.append(chunk)
+                            } else {
+                                state.outData.append(chunk)
+                            }
+                            state.lock.unlock()
+                            if let onLine {
+                                lineBuffer.append(chunk)
+                                while let sep = lineBuffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+                                    let slice = lineBuffer[..<sep]
+                                    lineBuffer.removeSubrange(...sep)
+                                    if !slice.isEmpty {
+                                        onLine(String(decoding: slice, as: UTF8.self))
+                                    }
+                                }
+                            }
+                        }
+                        if let onLine, !lineBuffer.isEmpty {
+                            onLine(String(decoding: lineBuffer, as: UTF8.self))
+                        }
+                    }
+                }
+
+                startReader(outHandle, isError: false)
+                startReader(errHandle, isError: true)
+
+                // If cancellation arrived in the window between the pre-run check
+                // and process.run(), terminate now.
+                state.lock.lock()
+                let cancelledDuringLaunch = state.cancelled
+                state.lock.unlock()
+                if cancelledDuringLaunch {
+                    terminate(false)
                 }
             }
         } onCancel: {
