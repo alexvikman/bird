@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import SwiftUI
 import Testing
@@ -190,7 +191,7 @@ struct UpdateProgressTests {
         // Stable -> Nightly clears any skipped version and immediately offers nightly.
         model.skippedVersion = "nightly-8878c15"
         model.setUpdateChannel("nightly")
-        for _ in 0..<80 where model.update?.channel != "nightly" {
+        for _ in 0..<240 where model.update?.channel != "nightly" {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
         #expect(model.updateChannel == "nightly")
@@ -202,7 +203,7 @@ struct UpdateProgressTests {
         // Simulate running a nightly build and switching Nightly -> Stable.
         try "nightly-8878c15".write(to: versionFile, atomically: true, encoding: .utf8)
         model.setUpdateChannel("stable")
-        for _ in 0..<80 where model.update?.channel != "stable" {
+        for _ in 0..<240 where model.update?.channel != "stable" {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
         #expect(model.updateChannel == "stable")
@@ -576,16 +577,24 @@ struct ProcessAndQueueTests {
 
         var sawDownloadProgress = false
         var observedErrors: [String] = []
+        let progressSub = model.$phpProgress.sink { progress in
+            if progress?.fraction == 0.5 {
+                sawDownloadProgress = true
+            }
+        }
+        let errorSub = model.$error.dropFirst().sink { err in
+            if let err {
+                observedErrors.append(err)
+            }
+        }
+        defer {
+            progressSub.cancel()
+            errorSub.cancel()
+        }
 
         model.updateAllPhp()
 
-        for _ in 0..<80 {
-            if let err = model.error {
-                observedErrors.append(err)
-            }
-            if let p = model.phpProgress, p.fraction == 0.5 {
-                sawDownloadProgress = true
-            }
+        for _ in 0..<240 {
             if !model.busy && model.phpProgress == nil && model.state?.phpVersions.first?.version == "8.4.27" {
                 break
             }

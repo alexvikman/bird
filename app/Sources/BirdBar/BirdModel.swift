@@ -960,12 +960,14 @@ final class BirdModel: ObservableObject {
         let lineHandler: (@Sendable (String) -> Void)?
         if streamProgress {
             lineHandler = { [weak self] line in
-                Task { @MainActor in
-                    guard let self, var progress = self.phpProgress else { return }
-                    let versionFinished = progress.consume(line: line)
-                    self.phpProgress = progress
-                    if versionFinished {
-                        await self.refresh()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, var progress = self.phpProgress else { return }
+                        let versionFinished = progress.consume(line: line)
+                        self.phpProgress = progress
+                        if versionFinished {
+                            Task { await self.refresh() }
+                        }
                     }
                 }
             }
