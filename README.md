@@ -292,10 +292,13 @@ ssh-keygen -Y verify -f allowed_signers -I bird-release -n bird-release -s SHA25
 sha256sum -c --ignore-missing SHA256SUMS.txt   # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 ```
 
-Rolling `nightly` pre-releases (built on every green push to `main`) are signed
-with a separate key and namespace (`bird-nightly`, compiled into `NIGHTLY_KEYS`
-in `src/signing.rs`) stored in the `nightly` environment scoped to `main`, so
-CI nightly credentials can never sign a stable release. The nightly key is
+Immutable nightly pre-releases (`nightly-YYYYMMDD-HHMMSS-<sha>`, built on every
+green push to `main` with automatic pruning of older nightlies) are signed with
+a separate key and namespace (`bird-nightly`, compiled into `NIGHTLY_KEYS` in
+`src/signing.rs`) stored in the `nightly` environment scoped to `main`, so CI
+nightly credentials can never sign a stable release. Each nightly archive name
+includes its commit SHA, binding `SHA256SUMS.txt` cryptographically to that
+exact commit. The nightly key is
 
 ```text
 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILn/59/OooV4rKLzjNILsOHH0yDuWuMgSndiaKFYOtfo bird-nightly

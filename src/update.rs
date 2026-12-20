@@ -113,23 +113,31 @@ impl Release {
     }
 
     pub fn is_nightly(&self) -> bool {
-        self.tag_name == "nightly"
+        self.tag_name == "nightly" || self.tag_name.starts_with("nightly-")
     }
 
     pub fn nightly_short_sha(&self) -> Option<String> {
-        short_sha(&self.target_commitish)
+        nightly_tag(&self.tag_name, &self.target_commitish).map(|(_, commit)| commit)
     }
 
-    /// Asset version token used in filenames: `"nightly"` or `"0.4.25"`.
-    pub fn asset_version(&self) -> &str {
-        if self.is_nightly() {
-            "nightly"
+    /// Asset version token used in filenames: `"nightly-76b0d6c"` for
+    /// versioned immutable nightlies, `"nightly"` for a legacy rolling tag,
+    /// or `"0.4.27"` for stable semver releases.
+    pub fn asset_version(&self) -> String {
+        if self.tag_name == "nightly" {
+            "nightly".to_string()
+        } else if let Some(commit) = self.nightly_short_sha() {
+            format!("nightly-{commit}")
+        } else if self.is_nightly() {
+            "nightly".to_string()
         } else {
-            release_version(&self.tag_name).unwrap_or(&self.tag_name)
+            release_version(&self.tag_name)
+                .unwrap_or(&self.tag_name)
+                .to_string()
         }
     }
 
-    /// Human-readable display version (`"0.4.25"` or `"nightly-76b0d6c"`).
+    /// Human-readable display version (`"0.4.27"` or `"nightly-76b0d6c"`).
     pub fn display_version(&self) -> String {
         if self.is_nightly() {
             match self.nightly_short_sha() {
@@ -137,16 +145,20 @@ impl Release {
                 None => "nightly".to_string(),
             }
         } else {
-            self.asset_version().to_string()
+            release_version(&self.tag_name)
+                .unwrap_or(&self.tag_name)
+                .to_string()
         }
     }
 
     /// Safe GitHub release page URL derived from the validated tag.
     pub fn url(&self) -> String {
-        if self.is_nightly() {
+        if self.tag_name == "nightly" {
             format!("https://github.com/{REPO}/releases/tag/nightly")
+        } else if nightly_tag(&self.tag_name, &self.target_commitish).is_some() {
+            format!("https://github.com/{REPO}/releases/tag/{}", self.tag_name)
         } else {
-            release_url(self.asset_version())
+            release_url(release_version(&self.tag_name).unwrap_or(""))
         }
     }
 
@@ -186,20 +198,21 @@ impl Release {
                 if running_short.is_some() {
                     return true;
                 }
-                is_newer(self.asset_version(), running_semver)
+                is_newer(&self.asset_version(), running_semver)
             }
             UpdateChannel::Nightly => {
                 if self.is_nightly() {
-                    match (self.nightly_short_sha(), running_short) {
-                        (Some(avail), Some(running)) => avail != running,
-                        (Some(_), None) => true,
-                        (None, None) => true,
-                        (None, Some(_)) => false,
+                    let Some(avail) = self.nightly_short_sha() else {
+                        return false;
+                    };
+                    match running_short {
+                        Some(running) => avail != running,
+                        None => true,
                     }
                 } else {
                     !self.prerelease
                         && release_version(&self.tag_name).is_some()
-                        && is_newer(self.asset_version(), running_semver)
+                        && is_newer(&self.asset_version(), running_semver)
                 }
             }
         }
@@ -256,7 +269,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `0.2.0` for a `v0.2.0` tag; other tags (like `php` or `nightly`) are not
+/// `0.2.0` for a `v0.2.0` tag; other tags (like `php` or `nightly-*`) are not
 /// stable semver Bird releases.
 fn release_version(tag: &str) -> Option<&str> {
     let v = tag.strip_prefix('v')?;
@@ -266,6 +279,31 @@ fn release_version(tag: &str) -> Option<&str> {
             .iter()
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())))
     .then_some(v)
+}
+
+/// Parses an immutable nightly tag (`nightly-YYYYMMDD-HHMMSS-<sha>`) or legacy
+/// `nightly` tag into a deterministic lexicographical sort key and 7-char
+/// lowercase commit SHA.
+pub fn nightly_tag(tag: &str, target_commitish: &str) -> Option<(String, String)> {
+    if tag == "nightly" {
+        let commit = short_sha(target_commitish)?;
+        return Some(("0".to_string(), commit));
+    }
+    let rest = tag.strip_prefix("nightly-")?;
+    let parts: Vec<&str> = rest.split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let (date, time, sha) = (parts[0], parts[1], parts[2]);
+    if date.len() != 8
+        || !date.bytes().all(|b| b.is_ascii_digit())
+        || time.len() != 6
+        || !time.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let commit = short_sha(sha)?;
+    Some((format!("1-{date}-{time}"), commit))
 }
 
 /// How long to wait (`17 minutes`) if GitHub refused a request because of its
@@ -294,8 +332,10 @@ fn rate_limited(status: u16, header: impl Fn(&str) -> Option<i64>, now: i64) -> 
 ///
 /// Channels are strictly separated without ever comparing `published_at`:
 /// - `Stable` picks the highest semver published, non-draft, non-prerelease `vX.Y.Z` tag.
-/// - `Nightly` always picks the rolling `nightly` release, falling back to the
-///   latest `Stable` release only when no published `nightly` release exists.
+/// - `Nightly` picks the newest published nightly pre-release ordered
+///   deterministically by its embedded tag timestamp (`nightly-YYYYMMDD-HHMMSS-<sha7>`,
+///   with legacy `nightly` sorted below versioned tags), falling back to the
+///   latest `Stable` release only when no published nightly release exists.
 pub fn select_release_for_channel(releases: &[Release], channel: UpdateChannel) -> Option<Release> {
     let stable = releases
         .iter()
@@ -307,12 +347,23 @@ pub fn select_release_for_channel(releases: &[Release], channel: UpdateChannel) 
         return stable;
     }
 
-    let nightly = releases
+    let published_nightlies: Vec<&Release> = releases
         .iter()
-        .find(|r| !r.draft && r.is_nightly())
-        .cloned();
+        .filter(|r| !r.draft && r.is_nightly())
+        .collect();
 
-    nightly.or(stable)
+    if !published_nightlies.is_empty() {
+        return published_nightlies
+            .into_iter()
+            .filter_map(|r| {
+                let (order, _) = nightly_tag(&r.tag_name, &r.target_commitish)?;
+                Some((order, r))
+            })
+            .max_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, r)| r.clone());
+    }
+
+    stable
 }
 
 fn fetch_github_response(url: &str) -> Result<reqwest::blocking::Response> {
@@ -333,34 +384,10 @@ fn fetch_github_response(url: &str) -> Result<reqwest::blocking::Response> {
     Ok(response)
 }
 
-fn fetch_nightly_tag_release() -> Result<Option<Release>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/tags/nightly");
-    let response = fetch_github_response(&url)?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    let release: Release = response
-        .error_for_status()
-        .context("could not check for Bird releases on GitHub")?
-        .json()
-        .context("unexpected answer from GitHub")?;
-    Ok((!release.draft && release.is_nightly()).then_some(release))
-}
-
 /// The candidate Bird release for `channel`. Not GitHub's "latest release":
-/// the repository also has the `php` release with PHP builds, and the rolling
-/// `nightly` release stays updated in-place across many stable releases.
+/// the repository also has the `php` release with PHP builds and immutable
+/// `nightly-*` pre-releases.
 fn latest_release(channel: UpdateChannel) -> Result<Option<Release>> {
-    // Query `/releases/tags/nightly` directly for Nightly so the rolling
-    // release is always found even after 50+ newer stable releases push it off
-    // page 1 of `/releases`. Fall back to listing releases (for latest stable)
-    // only when no published `nightly` release exists.
-    if channel == UpdateChannel::Nightly
-        && let Some(nightly) = fetch_nightly_tag_release()?
-    {
-        return Ok(Some(nightly));
-    }
-
     let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
     let response = fetch_github_response(&url)?;
     let releases: Vec<Release> = response
@@ -421,7 +448,7 @@ fn signed_notes(release: &Release) -> Option<String> {
     validate_download_url(&asset.browser_download_url).ok()?;
     let sums = verified_sums(release).ok()?;
     let notes = php::fetch(&php::http().ok()?, &asset.browser_download_url, 256 << 10).ok()?;
-    notes_if_signed(&sums, release.asset_version(), &notes)
+    notes_if_signed(&sums, &release.asset_version(), &notes)
 }
 
 /// `notes` as text, if `sums` (already verified) are those of `asset_version`
@@ -524,7 +551,7 @@ pub fn self_update(check_only: bool, channel_override: Option<UpdateChannel>) ->
     let archive = download_checked(
         &release,
         &sums,
-        &binary_archive(asset_ver),
+        &binary_archive(&asset_ver),
         &format!("bird {latest}"),
     )?;
     let binary = paths().bird_binary();
@@ -697,7 +724,7 @@ mod tests {
         let draft_030 = fake_release("v0.3.0", "main", true, false, "2026-12-21T08:00:00Z");
         let pre_030 = fake_release("v0.3.0", "main", false, true, "2026-12-21T08:00:00Z");
         let nightly_new = fake_release(
-            "nightly",
+            "nightly-20261220-120000-abcdef1",
             "abcdef1234567890",
             false,
             true,
@@ -740,13 +767,29 @@ mod tests {
         let draft_030 = fake_release("v0.3.0", "main", true, false, "2026-12-22T12:00:00Z");
         let prerelease_030 = fake_release("v0.3.0", "main", false, true, "2026-12-22T12:00:00Z");
         let php_builds = fake_release("php", "main", false, false, "2026-12-23T12:00:00Z");
-        // Rolling nightly keeps its original published_at when updated in-place on GitHub.
-        let nightly_rolling = fake_release(
-            "nightly",
+        // Immutable versioned nightlies + legacy `nightly` tag, all with older
+        // `published_at` than `v0.2.0`. Nightly must deterministically pick the
+        // newest `nightly-YYYYMMDD-HHMMSS-<sha7>` by embedded timestamp.
+        let nightly_older = fake_release(
+            "nightly-20261219-090000-1111111",
+            "111111101f0468e8facf14cc53a8eeb0abe00f82",
+            false,
+            true,
+            "2026-12-19T09:00:00Z",
+        );
+        let nightly_newest = fake_release(
+            "nightly-20261220-120000-8878c15",
             "8878c1501f0468e8facf14cc53a8eeb0abe00f82",
             false,
             true,
             "2026-12-20T10:29:58Z",
+        );
+        let nightly_legacy = fake_release(
+            "nightly",
+            "000000001f0468e8facf14cc53a8eeb0abe00f82",
+            false,
+            true,
+            "2026-12-20T17:00:00Z",
         );
 
         let releases = vec![
@@ -755,7 +798,9 @@ mod tests {
             draft_030.clone(),
             prerelease_030.clone(),
             php_builds.clone(),
-            nightly_rolling.clone(),
+            nightly_older.clone(),
+            nightly_newest.clone(),
+            nightly_legacy.clone(),
         ];
 
         // Stable always picks highest published, non-draft, non-prerelease semver tag.
@@ -764,29 +809,51 @@ mod tests {
         assert_eq!(picked_stable.tag_name, "v0.2.0");
         assert_eq!(picked_stable.display_version(), "0.2.0");
 
-        // Nightly always picks the rolling `nightly` release even when stable has a newer published_at.
+        // Nightly always picks the newest immutable `nightly-*` release even when
+        // stable or legacy `nightly` has a newer published_at.
         let picked_nightly =
             select_release_for_channel(&releases, UpdateChannel::Nightly).expect("nightly");
-        assert_eq!(picked_nightly.tag_name, "nightly");
+        assert_eq!(picked_nightly.tag_name, "nightly-20261220-120000-8878c15");
         assert_eq!(
             picked_nightly.nightly_short_sha().as_deref(),
             Some("8878c15")
         );
         assert_eq!(picked_nightly.display_version(), "nightly-8878c15");
-        assert_eq!(picked_nightly.asset_version(), "nightly");
+        assert_eq!(picked_nightly.asset_version(), "nightly-8878c15");
 
-        // Nightly falls back to latest stable only if no published `nightly` release exists.
+        // Legacy `nightly` tag still works when no versioned nightly exists yet.
+        let legacy_only = vec![stable_020.clone(), nightly_legacy];
+        let picked_legacy =
+            select_release_for_channel(&legacy_only, UpdateChannel::Nightly).expect("legacy");
+        assert_eq!(picked_legacy.tag_name, "nightly");
+        assert_eq!(picked_legacy.asset_version(), "nightly");
+
+        // Nightly falls back to latest stable ONLY if no published nightly release exists.
         let draft_nightly = fake_release(
-            "nightly",
+            "nightly-20261220-120000-8878c15",
             "8878c1501f0468e8facf14cc53a8eeb0abe00f82",
             true,
             true,
             "2026-12-20T10:29:58Z",
         );
-        let without_nightly = vec![stable_010, stable_020, draft_nightly, php_builds];
+        let without_nightly = vec![stable_010, stable_020.clone(), draft_nightly, php_builds];
         let fallback =
             select_release_for_channel(&without_nightly, UpdateChannel::Nightly).expect("fallback");
         assert_eq!(fallback.tag_name, "v0.2.0");
+
+        // When a published nightly release exists with an unparseable tag/commit,
+        // do not silently fall back to stable.
+        let invalid_nightly = fake_release(
+            "nightly-invalid",
+            "main",
+            false,
+            true,
+            "2026-12-20T10:29:58Z",
+        );
+        assert!(
+            select_release_for_channel(&[stable_020, invalid_nightly], UpdateChannel::Nightly)
+                .is_none()
+        );
     }
 
     #[test]
@@ -938,16 +1005,23 @@ mod tests {
         let old = format!("{bin_hash}  {}\n", binary_archive(version));
         assert_eq!(notes_if_signed(&old, version, notes), None);
 
-        // Nightly signed notes match `bird-nightly-<TARGET>.tar.gz`.
+        // Nightly signed notes and checksums are bound to the commit-specific archive name:
+        // replaying an older signed nightly's SHA256SUMS.txt (1111111) for a newer nightly
+        // (8878c15) fails closed.
         let nightly_sums = format!(
             "{bin_hash}  {}\n{}  {NOTES_ASSET}\n",
-            binary_archive("nightly"),
+            binary_archive("nightly-8878c15"),
             sha256_hex(notes)
         );
         assert_eq!(
-            notes_if_signed(&nightly_sums, "nightly", notes).as_deref(),
+            notes_if_signed(&nightly_sums, "nightly-8878c15", notes).as_deref(),
             Some("## Changes\n\n- Something\n")
         );
+        assert_eq!(
+            notes_if_signed(&nightly_sums, "nightly-1111111", notes),
+            None
+        );
+        assert!(checksum_for(&nightly_sums, &binary_archive("nightly-1111111")).is_none());
     }
 
     #[test]
@@ -956,9 +1030,20 @@ mod tests {
             release_url("0.5.0"),
             "https://github.com/alexvikman/bird/releases/tag/v0.5.0"
         );
-        let nightly = fake_release("nightly", "abcdef1234", false, true, "2026-12-20T00:00:00Z");
+        let nightly = fake_release(
+            "nightly-20261220-120000-abcdef1",
+            "abcdef1234",
+            false,
+            true,
+            "2026-12-20T00:00:00Z",
+        );
         assert_eq!(
             nightly.url(),
+            "https://github.com/alexvikman/bird/releases/tag/nightly-20261220-120000-abcdef1"
+        );
+        let legacy = fake_release("nightly", "abcdef1234", false, true, "2026-12-20T00:00:00Z");
+        assert_eq!(
+            legacy.url(),
             "https://github.com/alexvikman/bird/releases/tag/nightly"
         );
     }
