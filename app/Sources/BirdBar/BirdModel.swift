@@ -7,6 +7,7 @@ import ServiceManagement
 
 struct BirdState: Decodable {
     let birdVersion: String
+    let updateChannel: String?
     let birdHome: String
     let log: String
     let serviceInstalled: Bool
@@ -34,6 +35,7 @@ struct BirdState: Decodable {
     let paths: [String]
 
     var running: Bool { daemon != nil }
+    var effectiveUpdateChannel: String { updateChannel ?? "stable" }
 
     /// Active shared tunnels, sorted by site name.
     var activeTunnels: [Tunnel] {
@@ -287,6 +289,7 @@ struct UpdateInfo: Decodable {
     let current: String
     let latest: String?
     let available: Bool
+    let channel: String?
     let url: String?
     /// Release notes (Markdown).
     let notes: String?
@@ -568,9 +571,9 @@ final class BirdModel: ObservableObject {
         }
         lastUpdateCheck = UserDefaults.standard.object(forKey: Self.lastCheckKey) as? Date
         guard startBackground else { return }
-        confirmFinishedUpdate()
         Task {
             await refresh()
+            confirmFinishedUpdate()
             // Not for snapshots: GitHub answers 60 questions an hour, and a
             // round of images would use them up for the installed Bird too.
             if checkOnLaunch, !Self.isSnapshot { await checkForUpdates() }
@@ -1286,6 +1289,23 @@ final class BirdModel: ObservableObject {
         }
     }
 
+    /// Release channel stored in `~/.bird/config.toml` (`"stable"` or `"nightly"`).
+    var updateChannel: String {
+        state?.effectiveUpdateChannel ?? "stable"
+    }
+
+    /// Switches update channel (`"stable"` or `"nightly"`), clears any skipped
+    /// version from the previous channel, and immediately checks for updates.
+    func setUpdateChannel(_ channel: String) {
+        let normalized = channel == "nightly" ? "nightly" : "stable"
+        perform(["self-update", "--set-channel", normalized]) {
+            self.skippedVersion = nil
+            self.update = nil
+            self.updateError = nil
+            await self.checkForUpdates()
+        }
+    }
+
     /// A newer release exists and the user hasn't chosen to skip it: shows
     /// the dot on the menu bar icon and the "Update to …" menu item.
     var updateWaiting: Bool {
@@ -1378,15 +1398,21 @@ final class BirdModel: ObservableObject {
 
     /// The answer when there is no update (also used by the snapshot).
     func upToDateAlert() -> NSAlert {
-        Self.makeAlert(
+        let current = update?.current ?? state?.birdVersion ?? ""
+        let channel = update?.channel ?? updateChannel
+        let text = channel == "nightly"
+            ? "Bird \(current) is the latest nightly build."
+            : "Bird \(current) is the latest version."
+        return Self.makeAlert(
             title: "You're up to date!",
-            text: "Bird \(update?.current ?? state?.birdVersion ?? "") is the latest version.",
+            text: text,
             style: .informational)
     }
 
-    /// Release notes are Markdown; an alert shows plain text. Keeps the list,
-    /// joins wrapped lines into paragraphs as Markdown does, drops the
-    /// formatting, and caps the length.
+    /// Release notes are Markdown; an alert shows plain text. Everything below
+    /// a `---` rule is install/verification info for the GitHub release page
+    /// and is omitted here. Keeps lists, joins wrapped lines into paragraphs
+    /// as Markdown does, drops formatting, and caps the length.
     nonisolated static func plainNotes(_ markdown: String) -> String {
         var lines: [String] = []
         var joinable = false  // the last line is paragraph or list text
@@ -1396,6 +1422,7 @@ final class BirdModel: ObservableObject {
             .split(separator: "\n", omittingEmptySubsequences: false)
         {
             var l = raw.trimmingCharacters(in: .whitespaces)
+            if l.count >= 3 && l.allSatisfy({ $0 == "-" }) { break }
             let heading = l.hasPrefix("#")
             while l.hasPrefix("#") { l.removeFirst() }
             l = l.trimmingCharacters(in: .whitespaces)
@@ -1568,8 +1595,9 @@ final class BirdModel: ObservableObject {
     private func confirmFinishedUpdate() {
         guard let version = UserDefaults.standard.string(forKey: Self.installingKey) else { return }
         UserDefaults.standard.removeObject(forKey: Self.installingKey)
-        let running = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        guard running == version else { return }
+        let runningBird = state?.birdVersion
+        let runningApp = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        guard runningBird == version || runningApp == version else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             let alert = Self.makeAlert(
                 title: "Bird \(version) is installed",

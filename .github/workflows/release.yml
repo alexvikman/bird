@@ -1,21 +1,23 @@
-# Publishes a Bird release when a version tag (v0.2.0) is pushed: the bird
-# binary for macOS (arm64, x86_64) and Linux (x86_64, arm64, static musl),
-# Bird.app for macOS (with that bird inside), Bird.pkg (the installer for a
-# Mac: Bird.app for both processors, set up by its postinstall script), the
-# release notes (RELEASE_NOTES.md), SHA256SUMS signed
-# with Bird's release key (SHA256SUMS.sig, checked by `bird self-update`), and
-# GitHub build provenance attestations
-# (`gh attestation verify <file> -R alexvikman/bird`).
-# `bird self-update` installs from here.
+# Publishes a stable Bird release when a version tag (v0.2.0) is pushed: runs
+# the full CI verification suite cache-free, builds the bird binary for macOS
+# (arm64, x86_64) and Linux (x86_64, arm64, static musl), Bird.app for macOS
+# (with that bird inside), Bird.pkg (universal installer), the release notes
+# (RELEASE_NOTES.md), SHA256SUMS.txt signed with Bird's release key
+# (SHA256SUMS.sig, checked fail-closed by `bird self-update`), and GitHub build
+# provenance attestations (`gh attestation verify <file> -R alexvikman/bird`).
 #
-# Hardening: only people who can push tags can start it, the token is
-# read-only except in the release job, nothing from the event reaches a shell
-# except the tag name (through env, validated), and actions are SHA-pinned.
+# Hardening: only people who can push `v*.*.*` tags can start it, the token is
+# read-only except in the `publish` job, `publish` requires manual approval via
+# the protected `release` environment (Required Reviewer + `v*.*.*` tag policy),
+# nothing from the event reaches a shell except the validated tag name through
+# env, and every action is SHA-pinned.
 name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -37,16 +39,32 @@ jobs:
       - id: version
         env:
           TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag $TAG is not vX.Y.Z"; exit 1; }
-          version="${TAG#v}"
           cargo_version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
-          [ "$version" = "$cargo_version" ] || { echo "tag $TAG does not match Cargo.toml version $cargo_version"; exit 1; }
+          if [ "$REF_TYPE" = "tag" ]; then
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag $TAG is not vX.Y.Z"; exit 1; }
+            version="${TAG#v}"
+            [ "$version" = "$cargo_version" ] || { echo "tag $TAG does not match Cargo.toml version $cargo_version"; exit 1; }
+          else
+            version="$cargo_version"
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # Run the complete CI verification suite cache-free before building any
+  # release artifacts. GitHub Actions validates caller permissions against the
+  # union of all callee job permissions at startup; nightly-* jobs in ci.yml
+  # are skipped when github.workflow != 'CI'.
+  verify:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
 
   bird:
     name: bird (${{ matrix.target }})
-    needs: check
+    needs: [check, verify]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: true
@@ -158,12 +176,14 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  release:
+  publish:
     name: Publish
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [check, bird, app, pkg]
     runs-on: ubuntu-24.04
-    # The signing key is a secret of this environment, which requires the
-    # owner's approval before the job runs: pushing a tag alone can't sign.
+    # The signing key is a secret of this protected environment (Required
+    # Reviewer + `v*.*.*` tag policy): tests and builds run automatically on
+    # tag push, while signing and publication wait for manual approval.
     environment: release
     permissions:
       contents: write
@@ -179,40 +199,65 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      # Before the checksums, as a file of the release: Bird.app shows these
-      # notes, and only trusts them through the signed SHA256SUMS. The text
-      # on the release page itself can be edited without the signing key.
+      # Before the checksums, as a file of the release: Bird.app shows what is
+      # above `---` before updating, and only trusts it through the signed
+      # SHA256SUMS.txt. The text on the release page itself can be edited
+      # without the signing key. Uses curated docs/releases/vX.Y.Z.md when
+      # present, falling back to commit history otherwise.
       - name: Release notes
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          prev="$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)"
-          {
-            echo "## Changes"
-            echo
-            git log --no-merges --format='- %s' "${prev:+$prev..}$TAG" | grep -v '^- Release [0-9]' || true
-            echo
-            echo "Install or update with \`bird self-update\`. Every file is listed in \`SHA256SUMS\`, which is"
-            echo "signed with Bird's release key (\`SHA256SUMS.sig\`); build provenance can be checked with"
-            echo "\`gh attestation verify <file> -R ${GITHUB_REPOSITORY}\`."
-          } > dist/RELEASE_NOTES.md
+          if [ -f "docs/releases/$TAG.md" ]; then
+            cp "docs/releases/$TAG.md" dist/RELEASE_NOTES.md
+          else
+            version="${TAG#v}"
+            prev="$(git describe --tags --abbrev=0 --match 'v*.*.*' "$TAG^" 2>/dev/null || true)"
+            {
+              echo "## Changes"
+              echo
+              git log --no-merges --format='- %s' "${prev:+$prev..}$TAG" | grep -vE '^- Release [0-9]' || true
+              echo
+              echo "---"
+              echo
+              echo "## Install"
+              echo
+              echo "1. **macOS:** download \`Bird-${version}.pkg\` and open it. Because the package is not notarized yet, allow it under **System Settings → Privacy & Security → Open Anyway**."
+              echo "2. **Linux / CLI:** download \`bird-${version}-<target>.tar.gz\`, unpack it, and run \`./bird install\`."
+              echo "3. Already have Bird? Run \`bird self-update\` or choose **Check for Updates…** in the Bird menu."
+              echo
+              echo "## Verify the release"
+              echo
+              echo "Every release artifact is listed in \`SHA256SUMS.txt\`, signed with Bird's Ed25519 release key (\`SHA256SUMS.sig\`, namespace \`bird-release\`), and attested via GitHub build provenance:"
+              echo
+              echo "\`\`\`bash"
+              echo "shasum -a 256 -c --ignore-missing SHA256SUMS.txt"
+              echo "gh attestation verify Bird-${version}.pkg -R ${GITHUB_REPOSITORY}"
+              echo "\`\`\`"
+            } > dist/RELEASE_NOTES.md
+          fi
           cat dist/RELEASE_NOTES.md
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum -- * > SHA256SUMS
-          cat SHA256SUMS
-      - name: Sign SHA256SUMS
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
+          # Identical copy for older Bird versions (<= 0.4.25) whose updater
+          # looks for `SHA256SUMS` + `SHA256SUMS.sig`.
+          cp SHA256SUMS.txt SHA256SUMS
+          cat SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt
         env:
           SIGNING_KEY: ${{ secrets.BIRD_RELEASE_SIGNING_KEY }}
         run: |
-          [ -n "$SIGNING_KEY" ] || { echo "BIRD_RELEASE_SIGNING_KEY is not set in the release environment"; exit 1; }
+          [ -n "$SIGNING_KEY" ] || { echo "::error::BIRD_RELEASE_SIGNING_KEY is not set in the release environment"; exit 1; }
           umask 077
           key="$RUNNER_TEMP/release-key"
-          trap 'rm -f "$key"' EXIT
+          trap 'rm -f "$key" "$RUNNER_TEMP/allowed_signers"' EXIT
           printf '%s\n' "$SIGNING_KEY" > "$key"
-          rm -f dist/SHA256SUMS.sig # ssh-keygen would ask before overwriting
-          ssh-keygen -Y sign -f "$key" -n bird-release dist/SHA256SUMS
+          rm -f dist/SHA256SUMS.sig dist/SHA256SUMS.txt.sig
+          ssh-keygen -Y sign -f "$key" -n bird-release dist/SHA256SUMS.txt
+          mv dist/SHA256SUMS.txt.sig dist/SHA256SUMS.sig
           rm -f "$key"
           # The signature must verify against the keys compiled into this
           # release's bird, or `bird self-update` would refuse it.
@@ -221,10 +266,12 @@ jobs:
             sed 's/^/bird-release /' > "$RUNNER_TEMP/allowed_signers"
           [ -s "$RUNNER_TEMP/allowed_signers" ] || { echo "src/signing.rs has no RELEASE_KEYS"; exit 1; }
           ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I bird-release -n bird-release \
+            -s dist/SHA256SUMS.sig < dist/SHA256SUMS.txt
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I bird-release -n bird-release \
             -s dist/SHA256SUMS.sig < dist/SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-checksums: dist/SHA256SUMS
+          subject-checksums: dist/SHA256SUMS.txt
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}

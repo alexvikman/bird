@@ -1,8 +1,11 @@
-//! `bird self-update`: installs the latest Bird release from GitHub.
+//! `bird self-update`: installs the latest Bird release from GitHub on the
+//! selected channel (`stable` or `nightly`).
 //!
 //! Downloads the archive for this platform (and Bird.app on macOS, when it is
-//! installed), checks both against the release's SHA256SUMS, swaps them in
-//! atomically and restarts the daemon so it runs the new binary.
+//! installed), verifies the Ed25519 signature of `SHA256SUMS.txt` (or legacy
+//! `SHA256SUMS`) fail-closed using the channel's dedicated namespace and
+//! compiled-in keys, checks every archive's SHA-256 digest, swaps binaries in
+//! atomically, and restarts the daemon so it runs the new version.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,48 +14,195 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::config::{Config, UpdateChannel};
 use crate::paths::{paths, user_home};
 use crate::{control, install, php, ui};
 
 const REPO: &str = "alexvikman/bird";
 const TARGET: &str = env!("BIRD_TARGET");
 
+/// Allowed HTTPS hosts for GitHub API and release asset downloads.
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// Commit SHA baked into CI nightly builds via `BIRD_NIGHTLY_COMMIT`; `None`
+/// for stable and local builds.
+pub fn current_nightly_commit() -> Option<&'static str> {
+    option_env!("BIRD_NIGHTLY_COMMIT")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// First 7 lowercase hex characters of a commit SHA, if valid.
+pub fn short_sha(sha: &str) -> Option<String> {
+    let sha = sha.trim();
+    (sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| sha[..7].to_ascii_lowercase())
+}
+
+/// Current Cargo package semantic version (`"0.4.25"`).
+pub fn current_semver() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Human-readable label for the running build (`"0.4.25"` or `"nightly-76b0d6c"`).
+pub fn current_version_label() -> String {
+    match current_nightly_commit().and_then(short_sha) {
+        Some(short) => format!("nightly-{short}"),
+        None => current_semver().to_string(),
+    }
+}
+
 // What GitHub's API says about a release is not signed. Its notes (`body`)
 // and page link can be changed by anyone who can edit the release, so
 // neither is read: the notes come from a signed asset (`signed_notes`) and
-// the link is built from the version (`release_url`).
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
+// the link is built from the validated tag (`Release::url`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Release {
+    pub tag_name: String,
     #[serde(default)]
-    draft: bool,
+    pub target_commitish: String,
+    // Deserialized for completeness, never used to compare Stable vs Nightly:
+    // GitHub keeps `published_at` frozen across in-place rolling edits, and
+    // manually approved stable releases can have newer timestamps than main.
+    #[allow(dead_code)]
     #[serde(default)]
-    prerelease: bool,
-    assets: Vec<Asset>,
+    pub published_at: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub assets: Vec<Asset>,
 }
 
-/// The release notes as an asset, so the signed SHA256SUMS covers them.
+/// The release notes as an asset, so the signed checksums file covers them.
 const NOTES_ASSET: &str = "RELEASE_NOTES.md";
 
-/// The archive with the bird binary of `version` for this platform.
-fn binary_archive(version: &str) -> String {
-    format!("bird-{version}-{TARGET}.tar.gz")
+/// The archive with the bird binary of `asset_version` (`"0.4.25"` or `"nightly"`)
+/// for this platform.
+fn binary_archive(asset_version: &str) -> String {
+    format!("bird-{asset_version}-{TARGET}.tar.gz")
 }
 
-/// The page of a release (`version` is digits and dots, see `release_version`).
+/// The page of a stable release (`version` is digits and dots, see `release_version`).
 fn release_url(version: &str) -> String {
     format!("https://github.com/{REPO}/releases/tag/v{version}")
 }
 
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    browser_download_url: String,
+#[derive(Debug, Clone, Deserialize)]
+pub struct Asset {
+    pub name: String,
+    pub browser_download_url: String,
 }
 
 impl Release {
     fn asset(&self, name: &str) -> Option<&Asset> {
         self.assets.iter().find(|a| a.name == name)
+    }
+
+    /// Checksums file attached to the release (`SHA256SUMS.txt`, falling back
+    /// to legacy `SHA256SUMS` from earlier releases).
+    fn sums_asset(&self) -> Option<&Asset> {
+        self.asset("SHA256SUMS.txt")
+            .or_else(|| self.asset("SHA256SUMS"))
+    }
+
+    pub fn is_nightly(&self) -> bool {
+        self.tag_name == "nightly"
+    }
+
+    pub fn nightly_short_sha(&self) -> Option<String> {
+        short_sha(&self.target_commitish)
+    }
+
+    /// Asset version token used in filenames: `"nightly"` or `"0.4.25"`.
+    pub fn asset_version(&self) -> &str {
+        if self.is_nightly() {
+            "nightly"
+        } else {
+            release_version(&self.tag_name).unwrap_or(&self.tag_name)
+        }
+    }
+
+    /// Human-readable display version (`"0.4.25"` or `"nightly-76b0d6c"`).
+    pub fn display_version(&self) -> String {
+        if self.is_nightly() {
+            match self.nightly_short_sha() {
+                Some(short) => format!("nightly-{short}"),
+                None => "nightly".to_string(),
+            }
+        } else {
+            self.asset_version().to_string()
+        }
+    }
+
+    /// Safe GitHub release page URL derived from the validated tag.
+    pub fn url(&self) -> String {
+        if self.is_nightly() {
+            format!("https://github.com/{REPO}/releases/tag/nightly")
+        } else {
+            release_url(self.asset_version())
+        }
+    }
+
+    /// `(namespace, allowed_keys)` required to verify this release's checksums
+    /// signature. Stable and Nightly use separate keys and namespaces.
+    pub fn signing_policy(&self) -> (&'static str, &'static [&'static str]) {
+        if self.is_nightly() {
+            (
+                crate::signing::NIGHTLY_NAMESPACE,
+                crate::signing::NIGHTLY_KEYS,
+            )
+        } else {
+            (crate::signing::NAMESPACE, crate::signing::RELEASE_KEYS)
+        }
+    }
+
+    /// Decide whether this release should be offered to the currently running
+    /// build on `channel`.
+    pub fn is_update_for(
+        &self,
+        running_semver: &str,
+        running_nightly_commit: Option<&str>,
+        channel: UpdateChannel,
+    ) -> bool {
+        if self.draft {
+            return false;
+        }
+        let running_short = running_nightly_commit.and_then(short_sha);
+        match channel {
+            UpdateChannel::Stable => {
+                if self.is_nightly() || self.prerelease || release_version(&self.tag_name).is_none()
+                {
+                    return false;
+                }
+                // Switching from Nightly back to Stable always offers the
+                // latest stable `vX.Y.Z` release, even when semver matches.
+                if running_short.is_some() {
+                    return true;
+                }
+                is_newer(self.asset_version(), running_semver)
+            }
+            UpdateChannel::Nightly => {
+                if self.is_nightly() {
+                    match (self.nightly_short_sha(), running_short) {
+                        (Some(avail), Some(running)) => avail != running,
+                        (Some(_), None) => true,
+                        (None, None) => true,
+                        (None, Some(_)) => false,
+                    }
+                } else {
+                    !self.prerelease
+                        && release_version(&self.tag_name).is_some()
+                        && is_newer(self.asset_version(), running_semver)
+                }
+            }
+        }
     }
 }
 
@@ -65,11 +215,39 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     version_key(latest) > version_key(current)
 }
 
+/// Validates that a download URL uses HTTPS and points to an allowlisted
+/// GitHub host without embedded credentials.
+pub fn validate_download_url(url: &str) -> Result<()> {
+    let rest = url
+        .strip_prefix("https://")
+        .context("refusing non-HTTPS update URL")?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        bail!("refusing update URL with userinfo");
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ALLOWED_DOWNLOAD_HOSTS.contains(&host.as_str()) {
+        Ok(())
+    } else {
+        bail!("refusing update download from untrusted host '{host}'")
+    }
+}
+
 /// `<sha256>  <file>` lines, as written by sha256sum.
 fn checksum_for(sums: &str, file: &str) -> Option<String> {
     sums.lines().find_map(|line| {
         let (hash, name) = line.split_once(char::is_whitespace)?;
-        (name.trim().trim_start_matches('*') == file).then(|| hash.to_ascii_lowercase())
+        let hash = hash.trim();
+        let name = name.trim().trim_start_matches('*');
+        if name == file && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(hash.to_ascii_lowercase())
+        } else {
+            None
+        }
     })
 }
 
@@ -78,8 +256,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `0.2.0` for a `v0.2.0` tag; other tags (like the `php` builds release)
-/// are not Bird releases.
+/// `0.2.0` for a `v0.2.0` tag; other tags (like `php` or `nightly`) are not
+/// stable semver Bird releases.
 fn release_version(tag: &str) -> Option<&str> {
     let v = tag.strip_prefix('v')?;
     let parts: Vec<&str> = v.split('.').collect();
@@ -112,13 +290,36 @@ fn rate_limited(status: u16, header: impl Fn(&str) -> Option<i64>, now: i64) -> 
     })
 }
 
-/// The newest published Bird release. Not GitHub's "latest release": the
-/// repository also has the `php` release with PHP builds.
-fn latest_release() -> Result<Option<Release>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
+/// Selects the candidate release from a list of GitHub releases for `channel`.
+///
+/// Channels are strictly separated without ever comparing `published_at`:
+/// - `Stable` picks the highest semver published, non-draft, non-prerelease `vX.Y.Z` tag.
+/// - `Nightly` always picks the rolling `nightly` release, falling back to the
+///   latest `Stable` release only when no published `nightly` release exists.
+pub fn select_release_for_channel(releases: &[Release], channel: UpdateChannel) -> Option<Release> {
+    let stable = releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease && release_version(&r.tag_name).is_some())
+        .max_by_key(|r| version_key(release_version(&r.tag_name).unwrap_or("0")))
+        .cloned();
+
+    if channel == UpdateChannel::Stable {
+        return stable;
+    }
+
+    let nightly = releases
+        .iter()
+        .find(|r| !r.draft && r.is_nightly())
+        .cloned();
+
+    nightly.or(stable)
+}
+
+fn fetch_github_response(url: &str) -> Result<reqwest::blocking::Response> {
+    validate_download_url(url)?;
     let failed = "could not check for Bird releases on GitHub";
     let response = php::http()?
-        .get(&url)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .context(failed)?;
@@ -129,93 +330,139 @@ fn latest_release() -> Result<Option<Release>> {
             "GitHub is not answering more questions from this network right now. Try again in {wait}."
         );
     }
-    let releases: Vec<Release> = response
-        .error_for_status()
-        .context(failed)?
-        .json()
-        .context("unexpected answer from GitHub")?;
-    Ok(releases
-        .into_iter()
-        .filter(|r| !r.draft && !r.prerelease && release_version(&r.tag_name).is_some())
-        .max_by_key(|r| version_key(release_version(&r.tag_name).unwrap_or("0"))))
+    Ok(response)
 }
 
-/// Downloads a release asset and checks it against SHA256SUMS.
+fn fetch_nightly_tag_release() -> Result<Option<Release>> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/tags/nightly");
+    let response = fetch_github_response(&url)?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let release: Release = response
+        .error_for_status()
+        .context("could not check for Bird releases on GitHub")?
+        .json()
+        .context("unexpected answer from GitHub")?;
+    Ok((!release.draft && release.is_nightly()).then_some(release))
+}
+
+/// The candidate Bird release for `channel`. Not GitHub's "latest release":
+/// the repository also has the `php` release with PHP builds, and the rolling
+/// `nightly` release stays updated in-place across many stable releases.
+fn latest_release(channel: UpdateChannel) -> Result<Option<Release>> {
+    // Query `/releases/tags/nightly` directly for Nightly so the rolling
+    // release is always found even after 50+ newer stable releases push it off
+    // page 1 of `/releases`. Fall back to listing releases (for latest stable)
+    // only when no published `nightly` release exists.
+    if channel == UpdateChannel::Nightly
+        && let Some(nightly) = fetch_nightly_tag_release()?
+    {
+        return Ok(Some(nightly));
+    }
+
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
+    let response = fetch_github_response(&url)?;
+    let releases: Vec<Release> = response
+        .error_for_status()
+        .context("could not check for Bird releases on GitHub")?
+        .json()
+        .context("unexpected answer from GitHub")?;
+    Ok(select_release_for_channel(&releases, channel))
+}
+
+/// Downloads a release asset and checks it against the signed checksums.
 fn download_checked(release: &Release, sums: &str, name: &str, label: &str) -> Result<Vec<u8>> {
     let asset = release
         .asset(name)
         .with_context(|| format!("release {} has no {name}", release.tag_name))?;
+    validate_download_url(&asset.browser_download_url)?;
     let expected =
-        checksum_for(sums, name).with_context(|| format!("SHA256SUMS lists no {name}"))?;
+        checksum_for(sums, name).with_context(|| format!("SHA256SUMS.txt lists no {name}"))?;
     let bytes = php::download(&asset.browser_download_url, label, php::MAX_DOWNLOAD)?;
     let actual = sha256_hex(&bytes);
     if actual != expected {
-        bail!("{name} failed verification: sha256 {actual}, SHA256SUMS says {expected}");
+        bail!("{name} failed verification: sha256 {actual}, SHA256SUMS.txt says {expected}");
     }
     Ok(bytes)
 }
 
-/// SHA256SUMS of a release, once its signature checks out against a key
-/// compiled into Bird; the checksums then vouch for every file they list.
+/// Checksums of a release, once its signature checks out fail-closed against
+/// the release's channel namespace and keys compiled into Bird; the checksums
+/// then vouch for every file they list.
 fn verified_sums(release: &Release) -> Result<String> {
     let sums_asset = release
-        .asset("SHA256SUMS")
-        .context("the release has no SHA256SUMS")?;
+        .sums_asset()
+        .context("the release has no SHA256SUMS.txt")?;
     let sig_asset = release
         .asset("SHA256SUMS.sig")
         .context("the release is not signed (no SHA256SUMS.sig)")?;
+    let (namespace, allowed_keys) = release.signing_policy();
     // Both are small text files, read before anything vouches for them.
     let fetch = |asset: &Asset| -> Result<String> {
+        validate_download_url(&asset.browser_download_url)?;
         let bytes = php::fetch(&php::http()?, &asset.browser_download_url, 1 << 20)
             .with_context(|| format!("could not download {}", asset.name))?;
         String::from_utf8(bytes).with_context(|| format!("{} is not text", asset.name))
     };
     let sums = fetch(sums_asset)?;
     let sig = fetch(sig_asset)?;
-    crate::signing::verify(
-        sums.as_bytes(),
-        &sig,
-        crate::signing::NAMESPACE,
-        crate::signing::RELEASE_KEYS,
-    )
-    .context("the release signature is not valid")?;
+    crate::signing::verify(sums.as_bytes(), &sig, namespace, allowed_keys)
+        .context("the release signature is not valid")?;
     Ok(sums)
 }
 
-/// The notes of release `version`, if the release's signature covers them:
-/// its RELEASE_NOTES.md, listed in the signed SHA256SUMS. `None` for
-/// releases from before the notes were signed, or when anything about them
-/// doesn't check out; the app then shows the update without notes.
-fn signed_notes(release: &Release, version: &str) -> Option<String> {
+/// The notes of `release`, if the release's signature covers them: its
+/// `RELEASE_NOTES.md`, listed in the signed checksums. `None` for releases
+/// from before the notes were signed, or when anything about them doesn't
+/// check out; the app then shows the update without notes.
+fn signed_notes(release: &Release) -> Option<String> {
     let asset = release.asset(NOTES_ASSET)?;
+    validate_download_url(&asset.browser_download_url).ok()?;
     let sums = verified_sums(release).ok()?;
     let notes = php::fetch(&php::http().ok()?, &asset.browser_download_url, 256 << 10).ok()?;
-    notes_if_signed(&sums, version, &notes)
+    notes_if_signed(&sums, release.asset_version(), &notes)
 }
 
-/// `notes` as text, if `sums` (already verified) are those of `version` and
-/// list this very file. An older release's SHA256SUMS carries a valid
+/// `notes` as text, if `sums` (already verified) are those of `asset_version`
+/// and list this very file. An older release's checksums carry a valid
 /// signature too, so the sums must name this version's binary.
-fn notes_if_signed(sums: &str, version: &str, notes: &[u8]) -> Option<String> {
-    checksum_for(sums, &binary_archive(version))?;
+fn notes_if_signed(sums: &str, asset_version: &str, notes: &[u8]) -> Option<String> {
+    checksum_for(sums, &binary_archive(asset_version))?;
     if checksum_for(sums, NOTES_ASSET)? != sha256_hex(notes) {
         return None;
     }
     String::from_utf8(notes.to_vec()).ok()
 }
 
-/// `bird self-update --check --json`, for the macOS app.
-pub fn check_json() -> Result<()> {
-    let current = env!("CARGO_PKG_VERSION");
-    let release = latest_release()?;
-    let latest = release
+fn effective_channel(override_channel: Option<UpdateChannel>) -> Result<UpdateChannel> {
+    if let Some(ch) = override_channel {
+        return Ok(ch);
+    }
+    Ok(Config::load()?.update_channel)
+}
+
+/// Persist the default update channel (`stable` or `nightly`) in `config.toml`.
+pub fn set_channel(channel: UpdateChannel) -> Result<()> {
+    let mut cfg = Config::load()?;
+    cfg.update_channel = channel;
+    cfg.save()?;
+    ui::ok(format!("update channel set to {}", channel.as_str()));
+    Ok(())
+}
+
+/// `bird self-update --check --json [--channel stable|nightly]`, for the macOS app.
+pub fn check_json(channel_override: Option<UpdateChannel>) -> Result<()> {
+    let channel = effective_channel(channel_override)?;
+    let current = current_version_label();
+    let release = latest_release(channel)?;
+    let latest = release.as_ref().map(Release::display_version);
+    let available = release
         .as_ref()
-        .and_then(|r| release_version(&r.tag_name))
-        .map(str::to_string);
-    let available = latest.as_deref().is_some_and(|l| is_newer(l, current));
+        .is_some_and(|r| r.is_update_for(current_semver(), current_nightly_commit(), channel));
     // Only fetched when there is something to show them for.
-    let notes = match (&release, &latest) {
-        (Some(release), Some(latest)) if available => signed_notes(release, latest),
+    let notes = match &release {
+        Some(release) if available => signed_notes(release),
         _ => None,
     };
     println!(
@@ -224,47 +471,60 @@ pub fn check_json() -> Result<()> {
             "current": current,
             "latest": latest,
             "available": available,
+            "channel": channel.as_str(),
             "notes": notes,
-            "url": latest.as_deref().map(release_url),
+            "url": release.as_ref().map(Release::url),
         })
     );
     Ok(())
 }
 
-pub fn self_update(check_only: bool) -> Result<()> {
-    let current = env!("CARGO_PKG_VERSION");
-    let Some(release) = latest_release()? else {
+pub fn self_update(check_only: bool, channel_override: Option<UpdateChannel>) -> Result<()> {
+    let channel = effective_channel(channel_override)?;
+    let current = current_version_label();
+    let Some(release) = latest_release(channel)? else {
         ui::ok(format!(
             "bird {current}: no Bird releases are published yet"
         ));
         return Ok(());
     };
-    let latest = release_version(&release.tag_name)
-        .unwrap_or("0")
-        .to_string();
-    if !is_newer(&latest, current) {
-        ui::ok(format!("bird {current} is up to date"));
+    let latest = release.display_version();
+    if !release.is_update_for(current_semver(), current_nightly_commit(), channel) {
+        ui::ok(format!(
+            "bird {current} is up to date ({} channel)",
+            channel.as_str()
+        ));
         return Ok(());
     }
     if check_only {
         println!(
-            "bird {latest} is available (you have {current}): {}",
-            release_url(&latest)
+            "bird {latest} is available on the {} channel (you have {current}): {}",
+            channel.as_str(),
+            release.url()
         );
-        println!("Install it with `bird self-update`.");
+        match channel_override {
+            Some(ch) => println!(
+                "Install it with `bird self-update --channel {}`.",
+                ch.as_str()
+            ),
+            None => println!("Install it with `bird self-update`."),
+        }
         return Ok(());
     }
 
-    // SHA256SUMS only counts if it carries a signature from a key compiled
-    // into Bird; the checksums then vouch for every file below.
+    // Checksums only count if they carry a valid signature from a key compiled
+    // into Bird for this release's channel; the checksums then vouch for every
+    // file below.
     let sums = verified_sums(&release).context("not installing this release")?;
     ui::ok("release signature verified");
+
+    let asset_ver = release.asset_version();
 
     // The bird binary.
     let archive = download_checked(
         &release,
         &sums,
-        &binary_archive(&latest),
+        &binary_archive(asset_ver),
         &format!("bird {latest}"),
     )?;
     let binary = paths().bird_binary();
@@ -298,7 +558,7 @@ pub fn self_update(check_only: bool) -> Result<()> {
     // Bird.app, if it is installed.
     if let Some(app) = installed_app().filter(|_| cfg!(target_os = "macos")) {
         let arch = TARGET.split('-').next().unwrap_or("aarch64");
-        let name = format!("Bird-{latest}-macos-{arch}.app.zip");
+        let name = format!("Bird-{asset_ver}-macos-{arch}.app.zip");
         match download_checked(&release, &sums, &name, "Bird.app")
             .and_then(|zip| replace_app(&zip, &app))
         {
@@ -356,6 +616,15 @@ fn replace_app(zip: &[u8], app: &Path) -> Result<()> {
         let _ = std::fs::remove_dir_all(&staging);
         bail!("the downloaded archive does not contain Bird.app");
     }
+    let verified = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&new_app)
+        .status()
+        .context("could not verify Bird.app code signature")?;
+    if !verified.success() {
+        let _ = std::fs::remove_dir_all(&staging);
+        bail!("the downloaded Bird.app failed code signature verification");
+    }
     // -a: when the app runs this update, it is our ancestor, which pgrep and
     // pkill skip by default.
     let app_running = || {
@@ -395,6 +664,23 @@ fn replace_app(zip: &[u8], app: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn fake_release(
+        tag: &str,
+        commit: &str,
+        draft: bool,
+        prerelease: bool,
+        published_at: &str,
+    ) -> Release {
+        Release {
+            tag_name: tag.to_string(),
+            target_commitish: commit.to_string(),
+            published_at: published_at.to_string(),
+            draft,
+            prerelease,
+            assets: Vec::new(),
+        }
+    }
+
     #[test]
     fn compares_versions() {
         assert!(is_newer("0.2.0", "0.1.0"));
@@ -402,6 +688,162 @@ mod tests {
         assert!(is_newer("1.0.0", "0.99.99"));
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "0.2.0"));
+    }
+
+    #[test]
+    fn stable_and_nightly_channel_switching_rules() {
+        let stable_020 = fake_release("v0.2.0", "main", false, false, "2026-12-20T08:00:00Z");
+        let stable_010 = fake_release("v0.1.0", "main", false, false, "2026-12-19T08:00:00Z");
+        let draft_030 = fake_release("v0.3.0", "main", true, false, "2026-12-21T08:00:00Z");
+        let pre_030 = fake_release("v0.3.0", "main", false, true, "2026-12-21T08:00:00Z");
+        let nightly_new = fake_release(
+            "nightly",
+            "abcdef1234567890",
+            false,
+            true,
+            "2026-12-20T09:00:00Z",
+        );
+
+        // Stable user sees newer stable, not same stable, not draft, not prerelease, not nightly.
+        assert!(stable_020.is_update_for("0.1.0", None, UpdateChannel::Stable));
+        assert!(!stable_010.is_update_for("0.1.0", None, UpdateChannel::Stable));
+        assert!(!draft_030.is_update_for("0.1.0", None, UpdateChannel::Stable));
+        assert!(!pre_030.is_update_for("0.1.0", None, UpdateChannel::Stable));
+        assert!(!nightly_new.is_update_for("0.1.0", None, UpdateChannel::Stable));
+
+        // Stable -> Nightly always offers the latest nightly release.
+        assert!(nightly_new.is_update_for("0.1.0", None, UpdateChannel::Nightly));
+        assert!(nightly_new.is_update_for("9.9.9", None, UpdateChannel::Nightly));
+
+        // Nightly user on the same commit is up to date; on a different commit gets an update.
+        assert!(!nightly_new.is_update_for("0.1.0", Some("abcdef1999"), UpdateChannel::Nightly));
+        assert!(nightly_new.is_update_for("0.1.0", Some("1111111222"), UpdateChannel::Nightly));
+
+        // Nightly -> Stable always offers the latest stable vX.Y.Z even when semver matches or is lower.
+        assert!(stable_010.is_update_for("0.1.0", Some("abcdef1"), UpdateChannel::Stable));
+        assert!(stable_010.is_update_for("0.2.0", Some("abcdef1"), UpdateChannel::Stable));
+        assert!(stable_020.is_update_for("0.1.0", Some("abcdef1"), UpdateChannel::Stable));
+        assert!(!nightly_new.is_update_for("0.1.0", Some("1111111"), UpdateChannel::Stable));
+
+        // Nightly fallback to stable (when no nightly exists) only offers strictly newer semver.
+        assert!(stable_020.is_update_for("0.1.0", None, UpdateChannel::Nightly));
+        assert!(!stable_010.is_update_for("0.1.0", None, UpdateChannel::Nightly));
+        assert!(!stable_010.is_update_for("0.1.0", Some("abcdef1"), UpdateChannel::Nightly));
+        assert!(stable_020.is_update_for("0.1.0", Some("abcdef1"), UpdateChannel::Nightly));
+    }
+
+    #[test]
+    fn select_release_keeps_channels_strictly_separated() {
+        let stable_010 = fake_release("v0.1.0", "main", false, false, "2026-12-20T12:08:03Z");
+        // Stable release approved & published AFTER the rolling nightly's original published_at.
+        let stable_020 = fake_release("v0.2.0", "main", false, false, "2026-12-21T12:00:00Z");
+        let draft_030 = fake_release("v0.3.0", "main", true, false, "2026-12-22T12:00:00Z");
+        let prerelease_030 = fake_release("v0.3.0", "main", false, true, "2026-12-22T12:00:00Z");
+        let php_builds = fake_release("php", "main", false, false, "2026-12-23T12:00:00Z");
+        // Rolling nightly keeps its original published_at when updated in-place on GitHub.
+        let nightly_rolling = fake_release(
+            "nightly",
+            "8878c1501f0468e8facf14cc53a8eeb0abe00f82",
+            false,
+            true,
+            "2026-12-20T10:29:58Z",
+        );
+
+        let releases = vec![
+            stable_010.clone(),
+            stable_020.clone(),
+            draft_030.clone(),
+            prerelease_030.clone(),
+            php_builds.clone(),
+            nightly_rolling.clone(),
+        ];
+
+        // Stable always picks highest published, non-draft, non-prerelease semver tag.
+        let picked_stable =
+            select_release_for_channel(&releases, UpdateChannel::Stable).expect("stable");
+        assert_eq!(picked_stable.tag_name, "v0.2.0");
+        assert_eq!(picked_stable.display_version(), "0.2.0");
+
+        // Nightly always picks the rolling `nightly` release even when stable has a newer published_at.
+        let picked_nightly =
+            select_release_for_channel(&releases, UpdateChannel::Nightly).expect("nightly");
+        assert_eq!(picked_nightly.tag_name, "nightly");
+        assert_eq!(
+            picked_nightly.nightly_short_sha().as_deref(),
+            Some("8878c15")
+        );
+        assert_eq!(picked_nightly.display_version(), "nightly-8878c15");
+        assert_eq!(picked_nightly.asset_version(), "nightly");
+
+        // Nightly falls back to latest stable only if no published `nightly` release exists.
+        let draft_nightly = fake_release(
+            "nightly",
+            "8878c1501f0468e8facf14cc53a8eeb0abe00f82",
+            true,
+            true,
+            "2026-12-20T10:29:58Z",
+        );
+        let without_nightly = vec![stable_010, stable_020, draft_nightly, php_builds];
+        let fallback =
+            select_release_for_channel(&without_nightly, UpdateChannel::Nightly).expect("fallback");
+        assert_eq!(fallback.tag_name, "v0.2.0");
+    }
+
+    #[test]
+    fn signing_policy_separates_stable_and_nightly_channels() {
+        let stable = fake_release("v0.4.25", "main", false, false, "2026-12-20T00:00:00Z");
+        let nightly = fake_release("nightly", "abcdef1234", false, true, "2026-12-20T00:00:00Z");
+
+        let (stable_ns, stable_keys) = stable.signing_policy();
+        let (nightly_ns, nightly_keys) = nightly.signing_policy();
+
+        assert_eq!(stable_ns, crate::signing::NAMESPACE);
+        assert_eq!(nightly_ns, crate::signing::NIGHTLY_NAMESPACE);
+        assert_ne!(stable_ns, nightly_ns);
+        assert!(!stable_keys.is_empty());
+        assert!(!nightly_keys.is_empty());
+        assert_ne!(stable_keys, nightly_keys);
+    }
+
+    #[test]
+    fn validates_download_urls() {
+        assert!(
+            validate_download_url(
+                "https://github.com/alexvikman/bird/releases/download/nightly/SHA256SUMS.txt"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url("https://api.github.com/repos/alexvikman/bird/releases").is_ok()
+        );
+        assert!(validate_download_url("https://objects.githubusercontent.com/some/asset").is_ok());
+        assert!(
+            validate_download_url("https://release-assets.githubusercontent.com/some/asset")
+                .is_ok()
+        );
+        assert!(validate_download_url("http://github.com/alexvikman/bird").is_err());
+        assert!(validate_download_url("https://evil.example.com/bird.tar.gz").is_err());
+        assert!(validate_download_url("https://user@github.com/alexvikman/bird").is_err());
+    }
+
+    #[test]
+    fn sums_asset_prefers_txt_and_falls_back_to_legacy() {
+        let mut r = fake_release("v0.4.25", "main", false, false, "2026-12-20T00:00:00Z");
+        r.assets = vec![Asset {
+            name: "SHA256SUMS".into(),
+            browser_download_url:
+                "https://github.com/alexvikman/bird/releases/download/v0.4.25/SHA256SUMS".into(),
+        }];
+        assert_eq!(r.sums_asset().map(|a| a.name.as_str()), Some("SHA256SUMS"));
+
+        r.assets.push(Asset {
+            name: "SHA256SUMS.txt".into(),
+            browser_download_url: "https://github.com/alexvikman/bird/releases/download/v0.4.25/SHA256SUMS.txt".into(),
+        });
+        assert_eq!(
+            r.sums_asset().map(|a| a.name.as_str()),
+            Some("SHA256SUMS.txt")
+        );
     }
 
     #[test]
@@ -444,33 +886,40 @@ mod tests {
         assert_eq!(release_version("v0.2.0"), Some("0.2.0"));
         assert_eq!(release_version("v10.0.1"), Some("10.0.1"));
         assert_eq!(release_version("php"), None);
+        assert_eq!(release_version("nightly"), None);
         assert_eq!(release_version("v0.2"), None);
         assert_eq!(release_version("v0.2.0-rc1"), None);
     }
 
     #[test]
     fn finds_checksums() {
-        let sums = "abc123  bird-0.2.0-aarch64-apple-darwin.tar.gz\nDEF456 *Bird-0.2.0-macos-aarch64.app.zip\n";
-        assert_eq!(
-            checksum_for(sums, "bird-0.2.0-aarch64-apple-darwin.tar.gz").as_deref(),
-            Some("abc123")
+        let hash_a = "a".repeat(64);
+        let hash_b = "B".repeat(64);
+        let sums = format!(
+            "{hash_a}  bird-0.2.0-aarch64-apple-darwin.tar.gz\n{hash_b} *Bird-0.2.0-macos-aarch64.app.zip\nnotahash  bird-bad.tar.gz\n"
         );
         assert_eq!(
-            checksum_for(sums, "Bird-0.2.0-macos-aarch64.app.zip").as_deref(),
-            Some("def456")
+            checksum_for(&sums, "bird-0.2.0-aarch64-apple-darwin.tar.gz").as_deref(),
+            Some(hash_a.as_str())
         );
         assert_eq!(
-            checksum_for(sums, "bird-0.2.0-x86_64-apple-darwin.tar.gz"),
+            checksum_for(&sums, "Bird-0.2.0-macos-aarch64.app.zip").as_deref(),
+            Some("b".repeat(64).as_str())
+        );
+        assert_eq!(
+            checksum_for(&sums, "bird-0.2.0-x86_64-apple-darwin.tar.gz"),
             None
         );
+        assert_eq!(checksum_for(&sums, "bird-bad.tar.gz"), None);
     }
 
     #[test]
     fn notes_count_only_when_the_signed_sums_list_them() {
         let notes = b"## Changes\n\n- Something\n";
         let version = "0.5.0";
+        let bin_hash = "a".repeat(64);
         let sums = format!(
-            "abc123  {}\n{}  {NOTES_ASSET}\n",
+            "{bin_hash}  {}\n{}  {NOTES_ASSET}\n",
             binary_archive(version),
             sha256_hex(notes)
         );
@@ -486,8 +935,19 @@ mod tests {
         // The (validly signed) sums of another release.
         assert_eq!(notes_if_signed(&sums, "0.6.0", notes), None);
         // A release from before the notes were signed.
-        let old = format!("abc123  {}\n", binary_archive(version));
+        let old = format!("{bin_hash}  {}\n", binary_archive(version));
         assert_eq!(notes_if_signed(&old, version, notes), None);
+
+        // Nightly signed notes match `bird-nightly-<TARGET>.tar.gz`.
+        let nightly_sums = format!(
+            "{bin_hash}  {}\n{}  {NOTES_ASSET}\n",
+            binary_archive("nightly"),
+            sha256_hex(notes)
+        );
+        assert_eq!(
+            notes_if_signed(&nightly_sums, "nightly", notes).as_deref(),
+            Some("## Changes\n\n- Something\n")
+        );
     }
 
     #[test]
@@ -495,6 +955,11 @@ mod tests {
         assert_eq!(
             release_url("0.5.0"),
             "https://github.com/alexvikman/bird/releases/tag/v0.5.0"
+        );
+        let nightly = fake_release("nightly", "abcdef1234", false, true, "2026-12-20T00:00:00Z");
+        assert_eq!(
+            nightly.url(),
+            "https://github.com/alexvikman/bird/releases/tag/nightly"
         );
     }
 

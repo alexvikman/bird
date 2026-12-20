@@ -245,7 +245,7 @@ async fn main(
 
     tracing::info!(
         "bird {} ready — http {} · https {} · dns 127.0.0.1:{} · *.{}",
-        env!("CARGO_PKG_VERSION"),
+        env!("BIRD_VERSION"),
         http.local_addr()?,
         https.local_addr()?,
         cfg.dns_port,
@@ -522,7 +522,7 @@ async fn control_command(state: &Arc<State>, req: &serde_json::Value) -> serde_j
             let cfg = state.config();
             json!({
                 "ok": true,
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": env!("BIRD_VERSION"),
                 "pid": std::process::id(),
                 "uptime_secs": state.started.elapsed().as_secs(),
                 "tld": cfg.tld,

@@ -1,23 +1,34 @@
 //! Verifies signatures made with `ssh-keygen -Y sign` (OpenSSH's SSHSIG
-//! format, Ed25519 keys), so Bird only trusts a release's SHA256SUMS
+//! format, Ed25519 keys), so Bird only trusts a release's SHA256SUMS.txt
 //! (`bird self-update`) or the PHP builds' manifest.json (`bird php:install`)
 //! if it was signed with a key compiled into Bird.
 //!
-//! The private keys live in GitHub environments that need the owner's
-//! approval; someone who can push to the repository or edit a release can't
-//! produce a valid signature.
+//! Each signing key lives in its own GitHub environment with separate
+//! namespaces (`bird-release`, `bird-nightly`, `bird-php`). Stable releases
+//! and PHP builds require manual approval; the rolling nightly key is scoped
+//! to `main` and can never forge a stable release or PHP manifest.
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-/// Namespace the release signatures are made in (`ssh-keygen -n`).
+/// Namespace the stable release signatures are made in (`ssh-keygen -n`).
 pub const NAMESPACE: &str = "bird-release";
 
-/// Public keys whose signatures Bird accepts for its releases, as in an
-/// OpenSSH `.pub` file. More than one allows rotating keys.
+/// Public keys whose signatures Bird accepts for stable `vX.Y.Z` releases, as
+/// in an OpenSSH `.pub` file. More than one allows rotating keys.
 pub const RELEASE_KEYS: &[&str] = &[
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5iuep2RhMNGoxLgz+sc8qaXQ9as6/ZcDCzVpJPXVyn bird-release",
+];
+
+/// Namespace the rolling nightly signatures are made in (`ssh-keygen -n`).
+pub const NIGHTLY_NAMESPACE: &str = "bird-nightly";
+
+/// Public keys whose signatures Bird accepts for rolling `nightly`
+/// pre-releases. Kept separate from [`RELEASE_KEYS`] and [`PHP_KEYS`] so CI
+/// nightly credentials can never forge a stable release or PHP manifest.
+pub const NIGHTLY_KEYS: &[&str] = &[
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILn/59/OooV4rKLzjNILsOHH0yDuWuMgSndiaKFYOtfo bird-nightly",
 ];
 
 /// Namespace the PHP builds' manifest.json is signed in.
@@ -175,6 +186,10 @@ Nyf76+TkKmEs79iwnRfuvkIV7P5JQJzQ8=
             "untrusted key"
         );
         assert!(
+            verify(MESSAGE, SIGNATURE, NIGHTLY_NAMESPACE, &[TEST_KEY]).is_err(),
+            "release signature must not verify in nightly namespace"
+        );
+        assert!(
             verify(MESSAGE, SIGNATURE, "file", &[TEST_KEY]).is_err(),
             "other namespace"
         );
@@ -187,19 +202,40 @@ Nyf76+TkKmEs79iwnRfuvkIV7P5JQJzQ8=
 
     #[test]
     fn release_keys_parse() {
-        for key in RELEASE_KEYS.iter().chain(PHP_KEYS) {
-            ed25519_key_from_line(key).unwrap();
-        }
+        assert!(!RELEASE_KEYS.is_empty(), "no stable release key");
+        assert!(!NIGHTLY_KEYS.is_empty(), "no nightly release key");
         assert!(!PHP_KEYS.is_empty(), "no PHP manifest key");
-        // The PHP key lives in another environment (`php-release`, main)
-        // than the release key (`release`, v* tags); one key never signs both.
-        for key in PHP_KEYS {
-            let key = ed25519_key_from_line(key).unwrap();
+
+        assert_ne!(NAMESPACE, NIGHTLY_NAMESPACE);
+        assert_ne!(NAMESPACE, PHP_NAMESPACE);
+        assert_ne!(NIGHTLY_NAMESPACE, PHP_NAMESPACE);
+
+        let parse_all = |keys: &[&str]| -> Vec<Vec<u8>> {
+            keys.iter()
+                .map(|k| ed25519_key_from_line(k).unwrap())
+                .collect()
+        };
+        let release = parse_all(RELEASE_KEYS);
+        let nightly = parse_all(NIGHTLY_KEYS);
+        let php = parse_all(PHP_KEYS);
+
+        // Each key lives in a separate GitHub environment (`release` on
+        // `v*.*.*` tags, `nightly` on `main`, `php-release` on `main`);
+        // one key never signs for another channel or artifact class.
+        for key in &nightly {
             assert!(
-                RELEASE_KEYS
-                    .iter()
-                    .all(|r| ed25519_key_from_line(r).unwrap() != key),
-                "a PHP key is also a release key"
+                release.iter().all(|r| r != key),
+                "a nightly key is also a stable release key"
+            );
+            assert!(
+                php.iter().all(|p| p != key),
+                "a nightly key is also a PHP key"
+            );
+        }
+        for key in &php {
+            assert!(
+                release.iter().all(|r| r != key),
+                "a PHP key is also a stable release key"
             );
         }
     }

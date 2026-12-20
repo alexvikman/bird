@@ -121,17 +121,94 @@ struct UpdateProgressTests {
         #expect(steps.map(\.status) == [.done, .warning, .done])
     }
 
-    @Test("Formats markdown release notes into plain text")
+    @Test("Formats markdown release notes into plain text and stops at --- divider")
     func plainNotesFormatting() {
         let md = """
+        Summary of the release.
+
         ## Changes
 
         - Fix **bold** and `code`
           wrapped onto next line
         * Second item
+
+        ---
+
+        ## Install
+
+        Download Bird-0.4.26.pkg and run shasum.
         """
         let plain = BirdModel.plainNotes(md)
-        #expect(plain == "Changes\n\n• Fix bold and code wrapped onto next line\n• Second item")
+        #expect(plain == "Summary of the release.\n\nChanges\n\n• Fix bold and code wrapped onto next line\n• Second item")
+    }
+
+    @Test("Switching update channels persists selection, clears skipped version, and re-checks both ways")
+    @MainActor
+    func switchesUpdateChannelBothWays() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bird-channel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let channelFile = dir.appendingPathComponent("channel.txt")
+        let versionFile = dir.appendingPathComponent("version.txt")
+        try "stable".write(to: channelFile, atomically: true, encoding: .utf8)
+        try "0.4.25".write(to: versionFile, atomically: true, encoding: .utf8)
+
+        let fakeBird = dir.appendingPathComponent("bird")
+        let script = """
+        #!/bin/sh
+        CH=$(cat "\(channelFile.path)")
+        VER=$(cat "\(versionFile.path)")
+        if [ "$1" = "state" ]; then
+          cat <<JSON
+        {"bird_version":"$VER","update_channel":"$CH","bird_home":"\(dir.path)","log":"\(dir.path)/daemon.log","service_installed":true,"daemon":null,"tld":"test","php":null,"opcache":true,"xdebug":"off","php_versions":[],"php_memory_mb":null,"php_upload_mb":null,"php_available":null,"php_available_error":null,"sites":[],"proxies":[],"share_mail":[],"paths":[]}
+        JSON
+          exit 0
+        fi
+        if [ "$1" = "self-update" ] && [ "$2" = "--set-channel" ]; then
+          printf '%s' "$3" > "\(channelFile.path)"
+          exit 0
+        fi
+        if [ "$1" = "self-update" ] && [ "$2" = "--check" ] && [ "$3" = "--json" ]; then
+          if [ "$CH" = "nightly" ]; then
+            echo '{"current":"'"$VER"'","latest":"nightly-8878c15","available":true,"channel":"nightly","notes":null,"url":"https://github.com/alexvikman/bird/releases/tag/nightly"}'
+          else
+            echo '{"current":"'"$VER"'","latest":"0.4.25","available":true,"channel":"stable","notes":null,"url":"https://github.com/alexvikman/bird/releases/tag/v0.4.25"}'
+          fi
+          exit 0
+        fi
+        exit 0
+        """
+        try script.write(to: fakeBird, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBird.path)
+
+        let model = BirdModel(bird: fakeBird, startBackground: false)
+        await model.refresh()
+        #expect(model.updateChannel == "stable")
+
+        // Stable -> Nightly clears any skipped version and immediately offers nightly.
+        model.skippedVersion = "nightly-8878c15"
+        model.setUpdateChannel("nightly")
+        for _ in 0..<80 where model.update?.channel != "nightly" {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(model.updateChannel == "nightly")
+        #expect(model.skippedVersion == nil)
+        #expect(model.update?.latest == "nightly-8878c15")
+        #expect(model.update?.available == true)
+        #expect(model.updateWaiting)
+
+        // Simulate running a nightly build and switching Nightly -> Stable.
+        try "nightly-8878c15".write(to: versionFile, atomically: true, encoding: .utf8)
+        model.setUpdateChannel("stable")
+        for _ in 0..<80 where model.update?.channel != "stable" {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(model.updateChannel == "stable")
+        #expect(model.update?.latest == "0.4.25")
+        #expect(model.update?.available == true)
+        #expect(model.updateWaiting)
     }
 }
 

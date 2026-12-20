@@ -1,9 +1,11 @@
-# Tests, lints and builds Bird on every push to main and every pull request.
+# Tests, lints and builds Bird on every push to main and every pull request,
+# and updates the rolling `nightly` pre-release on every green push to main.
 #
-# Hardening: read-only token, no secrets, checkout keeps no credentials, and
-# every action is pinned to a commit SHA. `pull_request` (not
-# `pull_request_target`) runs fork PRs without access to anything; the repo
-# also requires approval before workflows from outside contributors run.
+# Hardening: read-only token by default (only `nightly-publish` requests write
+# and attestation scopes), checkout keeps no credentials, every action is
+# pinned to a commit SHA, and the nightly signing key lives in the `nightly`
+# environment scoped strictly to `main`. `pull_request` (not
+# `pull_request_target`) runs fork PRs without access to secrets.
 name: CI
 
 on:
@@ -16,13 +18,17 @@ on:
     paths-ignore:
       - "**.md"
       - "LICENSE"
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# PR runs cancel superseded pushes; pushes to main queue so caches save and
+# main always publishes a complete rolling nightly build.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -52,7 +58,9 @@ jobs:
 
       # Skip registry/src (unpacked quickly from registry/cache) and scope the
       # key to rustc's version so compiler upgrades start with a clean target/.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Tag/release verification runs cache-free.
+      - if: github.workflow == 'CI' && github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -96,8 +104,9 @@ jobs:
           echo "swift=$(swift --version 2>&1 | sed -n 's/.*Swift version \([^ ]*\).*/\1/p' | head -n1)" >> "$GITHUB_OUTPUT"
 
       # Separate key from the `rust` job so release and debug target/ caches
-      # do not overwrite each other.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # do not overwrite each other. Tag/release verification runs cache-free.
+      - if: github.workflow == 'CI' && github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -107,7 +116,8 @@ jobs:
           key: cargo-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchains.outputs.rust }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchains.outputs.rust }}-
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - if: github.workflow == 'CI' && github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: app/.build
           key: swift-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchains.outputs.swift }}-${{ hashFiles('app/Package.swift') }}
@@ -143,3 +153,263 @@ jobs:
           # Artifact validation, source pinning and signature checks, against
           # fixtures (no network).
           python3 -m unittest discover -s php-builds
+
+  nightly-bird:
+    name: Nightly bird (${{ matrix.target }})
+    if: >-
+      github.workflow == 'CI' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    needs: [rust, app, scripts]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          if [[ "$TARGET" == *-linux-musl ]]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          fi
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+          BIRD_NIGHTLY_COMMIT: ${{ github.sha }}
+        run: |
+          short="$(printf '%s' "$BIRD_NIGHTLY_COMMIT" | cut -c1-7 | tr '[:upper:]' '[:lower:]')"
+          cargo build --release --locked --target "$TARGET"
+          mkdir -p dist pkg
+          cp "target/$TARGET/release/bird" LICENSE README.md pkg/
+          ./pkg/bird --version | grep -qx "bird nightly-$short"
+          tar -czf "dist/bird-nightly-$TARGET.tar.gz" -C pkg bird LICENSE README.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-bird-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  nightly-app:
+    name: Nightly Bird.app (${{ matrix.arch }})
+    if: >-
+      github.workflow == 'CI' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    needs: [nightly-bird]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { arch: aarch64, target: aarch64-apple-darwin, runner: macos-15 }
+          - { arch: x86_64, target: x86_64-apple-darwin, runner: macos-15-intel }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-bird-${{ matrix.target }}
+          path: bird-dist
+      - name: Build
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          SHA: ${{ github.sha }}
+        run: |
+          short="$(printf '%s' "$SHA" | cut -c1-7 | tr '[:upper:]' '[:lower:]')"
+          cargo_version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          mkdir bird-bin
+          tar -xzf "bird-dist/bird-nightly-$TARGET.tar.gz" -C bird-bin bird
+          # CFBundleShortVersionString stays numeric for pkgbuild; the nightly
+          # commit is recorded separately in BirdNightlyCommit.
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $cargo_version" app/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :BirdNightlyCommit string $SHA" app/Info.plist 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Set :BirdNightlyCommit $SHA" app/Info.plist
+          BIRD_BINARY="$PWD/bird-bin/bird" app/build.sh
+          app/build/Bird.app/Contents/Helpers/bird --version | grep -qx "bird nightly-$short"
+          codesign --verify --deep --strict app/build/Bird.app
+          mkdir -p dist
+          ditto -c -k --keepParent app/build/Bird.app "dist/Bird-nightly-macos-$ARCH.app.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-app-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  nightly-pkg:
+    name: Nightly Bird.pkg
+    if: >-
+      github.workflow == 'CI' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    needs: [nightly-app]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-app-*
+          path: apps
+          merge-multiple: true
+      - name: Build
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          short="$(printf '%s' "$SHA" | cut -c1-7 | tr '[:upper:]' '[:lower:]')"
+          for arch in aarch64 x86_64; do
+            mkdir "$arch"
+            ditto -x -k "apps/Bird-nightly-macos-$arch.app.zip" "$arch"
+          done
+          app/pkg/universal.sh aarch64/Bird.app x86_64/Bird.app universal/Bird.app
+          universal/Bird.app/Contents/Helpers/bird --version | grep -qx "bird nightly-$short"
+          mkdir -p dist
+          app/pkg/build.sh universal/Bird.app "dist/Bird-nightly.pkg"
+          installer -pkginfo -pkg "dist/Bird-nightly.pkg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-pkg
+          path: dist/
+          if-no-files-found: error
+
+  nightly-publish:
+    name: Publish nightly
+    if: >-
+      github.workflow == 'CI' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    needs: [nightly-bird, nightly-app, nightly-pkg]
+    runs-on: ubuntu-24.04
+    # Scoped strictly to `main`; holds BIRD_NIGHTLY_SIGNING_KEY (separate from
+    # the manually approved `release` environment key).
+    environment: nightly
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-*
+          path: dist
+          merge-multiple: true
+      # Everything above `---` is shown inside Bird.app's update dialog (trusted
+      # via signed SHA256SUMS.txt); everything below is for the GitHub release page.
+      - name: Release notes
+        env:
+          SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          short="$(printf '%s' "$SHA" | cut -c1-7 | tr '[:upper:]' '[:lower:]')"
+          build_date="$(date -u +%Y-%m-%d)"
+          prev="$(git describe --tags --abbrev=0 --match 'v*.*.*' HEAD 2>/dev/null || true)"
+          {
+            echo "Automatic nightly build of \`main\` at \`${short}\` (${build_date}, run ${RUN_NUMBER}). Replaced in-place on every green push to \`main\`."
+            echo
+            if [ -n "$prev" ]; then
+              changes="$(git log --no-merges --format='- %s' "${prev}..HEAD" | grep -vE '^- Release [0-9]' || true)"
+              if [ -n "$changes" ]; then
+                echo "## Changes since ${prev}"
+                echo
+                printf '%s\n' "$changes"
+                echo
+              fi
+            fi
+            echo "---"
+            echo
+            echo "## Install"
+            echo
+            echo "1. **macOS:** download \`Bird-nightly.pkg\` and open it. Nightly builds are ad-hoc signed: allow the installer under **System Settings → Privacy & Security → Open Anyway**."
+            echo "2. **Linux / CLI:** download \`bird-nightly-<target>.tar.gz\`, unpack it, and run \`./bird install\`."
+            echo "3. Already have Bird? Open **Settings → Updates** and switch **Update channel** to **Nightly** (or run \`bird self-update --set-channel nightly\`); switch back to **Stable** at any time."
+            echo
+            echo "## Verify"
+            echo
+            echo "Every artifact is listed in \`SHA256SUMS.txt\`, signed with Bird's Ed25519 nightly key (\`SHA256SUMS.sig\`, namespace \`bird-nightly\`), and attested via GitHub build provenance:"
+            echo
+            echo "\`\`\`bash"
+            echo "shasum -a 256 -c --ignore-missing SHA256SUMS.txt"
+            echo "gh attestation verify Bird-nightly.pkg -R ${GITHUB_REPOSITORY}"
+            echo "\`\`\`"
+          } > dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS.txt"
+          mv "$RUNNER_TEMP/SHA256SUMS.txt" SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt
+        env:
+          SIGNING_KEY: ${{ secrets.BIRD_NIGHTLY_SIGNING_KEY }}
+        run: |
+          [ -n "$SIGNING_KEY" ] || { echo "::error::BIRD_NIGHTLY_SIGNING_KEY is not set in the nightly environment"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/nightly-key"
+          trap 'rm -f "$key" "$RUNNER_TEMP/allowed_signers"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          rm -f dist/SHA256SUMS.sig dist/SHA256SUMS.txt.sig
+          ssh-keygen -Y sign -f "$key" -n bird-nightly dist/SHA256SUMS.txt
+          mv dist/SHA256SUMS.txt.sig dist/SHA256SUMS.sig
+          rm -f "$key"
+          awk '/^pub const NIGHTLY_KEYS/,/\];$/' src/signing.rs |
+            grep -oE '"ssh-ed25519 [A-Za-z0-9+/=]+[^"]*"' | tr -d '"' |
+            sed 's/^/bird-nightly /' > "$RUNNER_TEMP/allowed_signers"
+          [ -s "$RUNNER_TEMP/allowed_signers" ] || { echo "src/signing.rs has no NIGHTLY_KEYS"; exit 1; }
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I bird-nightly -n bird-nightly \
+            -s dist/SHA256SUMS.sig < dist/SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS.txt
+      - name: Publish rolling nightly pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          short="$(printf '%s' "$SHA" | cut -c1-7 | tr '[:upper:]' '[:lower:]')"
+          build_date="$(date -u +%Y-%m-%d)"
+          if gh release view nightly --repo "$GH_REPO" >/dev/null 2>&1; then
+            if gh api "repos/${GH_REPO}/git/refs/tags/nightly" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/nightly" -f sha="$SHA" -F force=true >/dev/null
+            else
+              gh api -X POST "repos/${GH_REPO}/git/refs" -f ref="refs/tags/nightly" -f sha="$SHA" >/dev/null
+            fi
+            gh release upload nightly \
+              --repo "$GH_REPO" \
+              --clobber \
+              dist/*
+            gh release edit nightly \
+              --repo "$GH_REPO" \
+              --tag nightly \
+              --target "$SHA" \
+              --draft=false \
+              --prerelease \
+              --title "Bird Nightly ${build_date} (${short})" \
+              --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create nightly \
+              --repo "$GH_REPO" \
+              dist/* \
+              --target "$SHA" \
+              --prerelease \
+              --title "Bird Nightly ${build_date} (${short})" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

@@ -126,8 +126,17 @@ struct SettingsPane: View {
         }
     }
 
-    /// "0.4.6"; the app's own version too if it differs from bird's.
+    /// "0.4.6" or "nightly-abcdef1"; the app's own version too if it differs from bird's.
     private var version: String {
+        if state.birdVersion.hasPrefix("nightly-") {
+            if let commit = Bundle.main.object(forInfoDictionaryKey: "BirdNightlyCommit") as? String,
+               commit.count >= 7
+            {
+                let appLabel = "nightly-\(commit.prefix(7).lowercased())"
+                return appLabel == state.birdVersion ? state.birdVersion : "\(state.birdVersion) (app \(appLabel))"
+            }
+            return state.birdVersion
+        }
         let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         if let app, app != state.birdVersion {
             return "\(state.birdVersion) (app \(app))"
@@ -183,10 +192,32 @@ private struct UpdatesSection: View {
             ErrorText(error: error).cardRow()
         }
         Divider()
+        SettingRow(title: "Update channel", caption: channelCaption) {
+            Picker("Update channel", selection: Binding(
+                get: { model.updateChannel },
+                set: { next in
+                    guard next != model.updateChannel else { return }
+                    model.setUpdateChannel(next)
+                }
+            )) {
+                Text("Stable").tag("stable")
+                Text("Nightly").tag("nightly")
+            }
+            .labelsHidden()
+            .fixedSize()
+            .disabled(model.isBusy || model.checkingForUpdate)
+        }
+        Divider()
         ToggleRow(
             title: "Check for updates automatically",
             caption: "At launch and once a day. Nothing is installed without a click.",
             isOn: Binding(get: { model.checkOnLaunch }, set: { model.checkOnLaunch = $0 }))
+    }
+
+    private var channelCaption: String {
+        model.updateChannel == "nightly"
+            ? "Rolling pre-releases built from main. Switch back to Stable anytime."
+            : "Tagged releases only. Switch to Nightly to try upcoming changes."
     }
 
     @ViewBuilder

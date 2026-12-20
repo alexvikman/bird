@@ -15,7 +15,7 @@ use crate::{control, herd, install, php, proxy, shim};
 #[derive(Parser)]
 #[command(
     name = "bird",
-    version,
+    version = env!("BIRD_VERSION"),
     about = "Fast, minimal local PHP development: *.test sites, HTTPS and multiple PHP versions."
 )]
 struct Cli {
@@ -57,6 +57,17 @@ enum Command {
         /// With --check: print the result as JSON (used by the macOS app)
         #[arg(long, requires = "check")]
         json: bool,
+        /// Release channel to check or install (`stable` or `nightly`).
+        /// Defaults to `update_channel` in config.toml.
+        #[arg(long, value_parser = ["stable", "nightly"])]
+        channel: Option<String>,
+        /// Save the default update channel (`stable` or `nightly`) in config.toml
+        #[arg(
+            long = "set-channel",
+            value_parser = ["stable", "nightly"],
+            conflicts_with_all = ["check", "json", "channel"]
+        )]
+        set_channel: Option<String>,
     },
     /// Show the daemon state and running PHP pools
     Status,
@@ -394,10 +405,25 @@ pub fn main() -> Result<()> {
         Command::Doctor { json } => install::doctor(json),
         Command::AddToPath => crate::shell::add_to_path(),
         Command::SelfUpdate {
+            set_channel: Some(ch),
+            ..
+        } => crate::update::set_channel(crate::config::UpdateChannel::from_name(&ch)),
+        Command::SelfUpdate {
             check: true,
             json: true,
-        } => crate::update::check_json(),
-        Command::SelfUpdate { check, .. } => crate::update::self_update(check),
+            channel,
+            ..
+        } => crate::update::check_json(
+            channel
+                .as_deref()
+                .map(crate::config::UpdateChannel::from_name),
+        ),
+        Command::SelfUpdate { check, channel, .. } => crate::update::self_update(
+            check,
+            channel
+                .as_deref()
+                .map(crate::config::UpdateChannel::from_name),
+        ),
         Command::Status => status(),
         Command::Migrate { status } => {
             if !status {
@@ -871,7 +897,8 @@ fn state(available: bool) -> Result<()> {
         None => (None, None),
     };
     let out = json!({
-        "bird_version": env!("CARGO_PKG_VERSION"),
+        "bird_version": crate::update::current_version_label(),
+        "update_channel": cfg.update_channel.as_str(),
         "bird_home": paths().home,
         "log": paths().daemon_log(),
         "service_installed": install::is_system_installed(),

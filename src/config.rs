@@ -35,6 +35,9 @@ pub struct Config {
     pub opcache: bool,
     /// When requests run with Xdebug (`bird xdebug auto|on|off`).
     pub xdebug: XdebugMode,
+    /// Release channel used by `bird self-update` (`stable` or `nightly`).
+    #[serde(skip_serializing_if = "UpdateChannel::is_stable")]
+    pub update_channel: UpdateChannel,
     /// Where PHP builds are downloaded from: Bird's own release (with
     /// manifest.json), or a dl.static-php.dev distribution.
     pub php_mirror: String,
@@ -78,6 +81,36 @@ pub struct Config {
     pub sites: BTreeMap<String, SiteConfig>,
     /// Reverse proxies, keyed by site name.
     pub proxies: BTreeMap<String, ProxyConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// Tagged semantic version releases (`vX.Y.Z`).
+    #[default]
+    Stable,
+    /// Rolling pre-releases published on every green push to `main`.
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "nightly" => Self::Nightly,
+            _ => Self::Stable,
+        }
+    }
+
+    pub fn is_stable(&self) -> bool {
+        matches!(self, Self::Stable)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -143,6 +176,7 @@ impl Default for Config {
             php_idle_minutes: 30,
             opcache: true,
             xdebug: XdebugMode::Auto,
+            update_channel: UpdateChannel::Stable,
             php_mirror: crate::php::DEFAULT_MIRROR.into(),
             php_upload_mb: None,
             php_memory_mb: None,

@@ -15,7 +15,7 @@ notarized, so macOS wants you to allow it first under System Settings →
 Privacy & Security → Open Anyway.
 
 **Linux, or macOS without the menu bar app:** download
-`bird-<version>-<target>.tar.gz`, check it against `SHA256SUMS` (or
+`bird-<version>-<target>.tar.gz`, check it against `SHA256SUMS.txt` (or
 `gh attestation verify <file> -R alexvikman/bird`), unpack it and run
 `./bird install` (asks for sudo once).
 
@@ -27,7 +27,9 @@ cd my-app && bird isolate 8.3
 ```
 
 `bird self-update` installs new releases (and updates Bird.app); `bird
-self-update --check` only looks. From source: `cargo build --release &&
+self-update --check` only looks, and `bird self-update --set-channel nightly`
+(or **Settings → Updates** in Bird.app) switches between Stable and rolling
+Nightly builds. From source: `cargo build --release &&
 ./target/release/bird install`.
 
 ## How it works
@@ -264,16 +266,19 @@ Adding one: append a `Migration` with the next id (`YYYY_MM_DD_NNNNNN_name`)
 to `MIGRATIONS`. Make it idempotent, never change a released one, and add a
 test.
 
-Releases are signed. The release workflow signs `SHA256SUMS` with Bird's
+Releases are signed. The release workflow signs `SHA256SUMS.txt` with Bird's
 release key (`ssh-keygen -Y sign -n bird-release`, Ed25519) into
 `SHA256SUMS.sig`, and `bird self-update` only installs a release whose
 signature matches a public key compiled into the running binary
-(`RELEASE_KEYS` in `src/signing.rs`) and whose files match `SHA256SUMS`. The
-private key is a secret of the `release` environment, which needs the owner's
-approval, so pushing a tag or editing a release can't produce an update Bird
-accepts. The release notes Bird.app shows before an update are the release's
-`RELEASE_NOTES.md`, which `SHA256SUMS` lists; the text on the release page,
-which can be edited without the key, is never shown. The release key is
+(`RELEASE_KEYS` in `src/signing.rs`) and whose files match `SHA256SUMS.txt`.
+The private key is a secret of the `release` environment (scoped to `v*.*.*`
+tags with manual approval required), so pushing a tag or editing a release
+can't produce a stable update Bird accepts. The release notes Bird.app shows
+before an update come from the signed `RELEASE_NOTES.md` asset (everything
+above `---`, sourced from `docs/releases/vX.Y.Z.md` when present or commit
+history otherwise, while install and verification instructions live below
+`---` for the GitHub release page); the unsigned text on the release page
+itself is never shown. The stable release key is
 
 ```text
 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5iuep2RhMNGoxLgz+sc8qaXQ9as6/ZcDCzVpJPXVyn bird-release
@@ -283,8 +288,17 @@ and a download can be checked by hand with:
 
 ```bash
 echo "bird-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5iuep2RhMNGoxLgz+sc8qaXQ9as6/ZcDCzVpJPXVyn" > allowed_signers
-ssh-keygen -Y verify -f allowed_signers -I bird-release -n bird-release -s SHA256SUMS.sig < SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS   # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+ssh-keygen -Y verify -f allowed_signers -I bird-release -n bird-release -s SHA256SUMS.sig < SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt   # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+```
+
+Rolling `nightly` pre-releases (built on every green push to `main`) are signed
+with a separate key and namespace (`bird-nightly`, compiled into `NIGHTLY_KEYS`
+in `src/signing.rs`) stored in the `nightly` environment scoped to `main`, so
+CI nightly credentials can never sign a stable release. The nightly key is
+
+```text
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILn/59/OooV4rKLzjNILsOHH0yDuWuMgSndiaKFYOtfo bird-nightly
 ```
 
 PHP builds are signed the same way, with a separate key. The PHP workflow
