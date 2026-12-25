@@ -65,7 +65,7 @@ struct DoctorPane: View {
                             HStack(spacing: 8) {
                                 if state.running {
                                     Button("Restart") { model.perform("restart", "--daemon") }
-                                    Button("Stop…") { model.stopService() }
+                                    Button(model.runningAsService ? "Stop…" : "Stop") { model.stopService() }
                                 } else if state.serviceInstalled {
                                     Button("Start…") { model.startService() }
                                 }
@@ -184,7 +184,7 @@ private struct DoctorRow: View {
                 model.perform(["restart", "--daemon"]) { await model.runDoctor() }
             }
         case .install:
-            Button("Repair in \(model.terminal.name)") { model.repairInTerminal() }
+            Button("Repair in \(model.repairTerminal.name)") { model.repairInTerminal() }
                 .help("Runs bird install, which asks for your password")
         }
     }

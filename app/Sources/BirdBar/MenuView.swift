@@ -87,7 +87,7 @@ struct MenuContent: View {
                 .disabled(model.isBusy)
             Button("Restart PHP") { model.perform("restart", fromMenu: true) }
                 .disabled(model.isBusy)
-            Button("Stop Bird…") { model.stopService(fromMenu: true) }
+            Button(model.runningAsService ? "Stop Bird…" : "Stop Bird") { model.stopService(fromMenu: true) }
                 .disabled(model.isBusy)
         } else if state?.serviceInstalled == true {
             Button("Start Bird…") { model.startService(fromMenu: true) }
@@ -160,14 +160,14 @@ struct MenuContent: View {
 
     private func show(_ pane: Pane) {
         model.pane = pane
+        model.prepareToShowMainWindow()
         openWindow(id: "main")
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func showShared(_ siteName: String) {
         model.selectShared(siteName)
+        model.prepareToShowMainWindow()
         openWindow(id: "main")
-        NSApp.activate(ignoringOtherApps: true)
     }
 }
 

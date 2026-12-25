@@ -1,8 +1,29 @@
 import AppKit
 import SwiftUI
 
+/// Handles macOS reopen events (clicking the Dock icon or launching Bird again
+/// from Spotlight/Finder while it is already running in the menu bar).
+@MainActor
+final class BirdAppDelegate: NSObject, NSApplicationDelegate {
+    static var onReopen: (() -> Void)?
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            Self.onReopen?()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows where window.canBecomeMain {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        return true
+    }
+}
+
 @main
 struct BirdBarApp: App {
+    @NSApplicationDelegateAdaptor(BirdAppDelegate.self) private var appDelegate
     @StateObject private var model = BirdModel()
 
     init() {
@@ -46,7 +67,7 @@ struct BirdBarApp: App {
         MenuBarExtra {
             MenuContent(model: model)
         } label: {
-            MenuBarLabel(model: model)
+            MenuBarLabel(model: model, status: model.menuStatus)
         }
         .menuBarExtraStyle(.menu)
 
@@ -61,35 +82,53 @@ struct BirdBarApp: App {
 }
 
 /// The menu bar icon: filled while Bird runs, outlined when it is stopped; a
-/// dot when a site is shared or an update is waiting.
+/// dot when a site is shared or an update is waiting. Observes only the narrow
+/// `MenuBarStatus` so unrelated model changes never redraw the status item.
 struct MenuBarLabel: View {
-    @ObservedObject var model: BirdModel
+    let model: BirdModel
+    @ObservedObject var status: MenuBarStatus
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        let sharedCount = model.state?.activeTunnels.count ?? 0
         Image(nsImage: MenuBarIcon.image(
-            running: model.state?.running == true,
-            dot: model.updateWaiting || sharedCount > 0,
-            sharedCount: sharedCount))
+            running: status.running,
+            dot: status.dot,
+            sharedCount: status.sharedCount))
+            .onAppear { [weak model] in
+                BirdAppDelegate.onReopen = {
+                    model?.prepareToShowMainWindow()
+                    openWindow(id: "main")
+                }
+            }
             // A menu bar app shows nothing but its icon when it is opened.
             // The window opens by itself, once, right after the installer
             // (which starts the app with --open-window) and when Bird is not
             // installed, to say so.
-            .onReceive(model.$notInstalled) { missing in
+            .onReceive(status.$notInstalled) { missing in
                 guard model.opensWindowUnasked(notInstalled: missing) else { return }
+                model.prepareToShowMainWindow()
                 openWindow(id: "main")
-                NSApp.activate(ignoringOtherApps: true)
             }
     }
 }
 
+@MainActor
 enum MenuBarIcon {
+    private struct CacheKey: Hashable {
+        let running: Bool
+        let dot: Bool
+        let sharedCount: Int
+    }
+
+    private static var cache: [CacheKey: NSImage] = [:]
+
     /// Bird's swift (as in the app icon): filled while Bird runs, outlined
     /// when it is stopped, with a small dot in the top right corner when a
     /// site is shared or an update is waiting. A template image, so it follows
     /// the menu bar's light/dark appearance.
     static func image(running: Bool, dot: Bool, sharedCount: Int = 0) -> NSImage {
+        let key = CacheKey(running: running, dot: dot, sharedCount: sharedCount)
+        if let cached = cache[key] { return cached }
         let bird = NSRect(x: 0, y: 0, width: 20, height: 17)
         let size = NSSize(width: bird.width + (dot ? 8 : 0), height: bird.height)
         let image = NSImage(size: size, flipped: false) { rect in
@@ -117,6 +156,7 @@ enum MenuBarIcon {
         } else {
             image.accessibilityDescription = dot ? "Bird, update available" : "Bird"
         }
+        cache[key] = image
         return image
     }
 

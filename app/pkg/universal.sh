@@ -13,6 +13,6 @@ for binary in Contents/MacOS/Bird Contents/Helpers/bird; do
   lipo -create "$arm/$binary" "$intel/$binary" -output "$out/$binary"
 done
 # Signed again, inside out: the joined binaries are new files.
-codesign --force --sign - "$out/Contents/Helpers/bird"
+codesign --force --sign - --options runtime "$out/Contents/Helpers/bird"
 codesign --force --sign - --options runtime "$out"
 echo "built $out"

@@ -84,8 +84,22 @@ struct Daemon: Decodable {
     let version: String?
     let pid: Int?
     let uptimeSecs: Int?
+    let service: Bool?
+    let launchd: Bool?
     let fpm: [Pool]?
     let tunnels: [Tunnel]?
+    let droppedTunnels: [DroppedTunnel]?
+
+    /// Whether this daemon is managed by launchd/systemd (true) vs started in
+    /// the foreground via `bird daemon` (false).
+    func isService(installed: Bool) -> Bool {
+        service ?? launchd ?? installed
+    }
+}
+
+struct DroppedTunnel: Decodable, Equatable {
+    let id: Int
+    let site: String
 }
 
 struct Tunnel: Decodable, Identifiable, Equatable {
@@ -134,11 +148,31 @@ struct Site: Decodable, Identifiable {
     /// isolated, php-version-file, global or none
     let phpSource: String
     let phpInstalled: Bool
+    /// Whether the project folder exists on disk (computed by `bird state`,
+    /// or once during decoding for older CLIs so SwiftUI never stats in body).
+    let pathExists: Bool
 
-    /// Whether the project folder still exists on disk.
-    var pathExists: Bool {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+    private enum CodingKeys: String, CodingKey {
+        case name, domain, url, path, kind, secure, php, phpSource, phpInstalled, pathExists
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        domain = try c.decode(String.self, forKey: .domain)
+        url = try c.decode(String.self, forKey: .url)
+        path = try c.decode(String.self, forKey: .path)
+        kind = try c.decode(String.self, forKey: .kind)
+        secure = try c.decode(Bool.self, forKey: .secure)
+        php = try c.decodeIfPresent(String.self, forKey: .php)
+        phpSource = try c.decode(String.self, forKey: .phpSource)
+        phpInstalled = try c.decode(Bool.self, forKey: .phpInstalled)
+        if let exists = try c.decodeIfPresent(Bool.self, forKey: .pathExists) {
+            pathExists = exists
+        } else {
+            var isDir: ObjCBool = false
+            pathExists = FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        }
     }
 }
 
@@ -303,6 +337,12 @@ struct TerminalApp: Identifiable {
     let name: String
     let url: URL
 
+    /// Whether this terminal executes `.command` shell scripts when opened via
+    /// `NSWorkspace`. Terminals that don't fall back to Terminal.app for repair.
+    var runsCommandFiles: Bool {
+        id != "dev.warp.Warp-Stable"
+    }
+
     static let standard = TerminalApp(
         id: "com.apple.Terminal", name: "Terminal",
         url: URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"))
@@ -352,23 +392,31 @@ enum Validation {
         return nil
     }
 
-    /// Mirrors `sites::slug` in Rust so the app can select the newly added proxy.
+    /// Mirrors `sites::slug` in Rust so the app previews and selects the exact
+    /// same proxy name that `bird proxy` creates.
     static func slugify(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var out = ""
-        var prevDash = false
-        for ch in trimmed {
-            if ch.isASCII && (ch.isLetter || ch.isNumber || ch == ".") {
-                out.append(ch)
-                prevDash = false
-            } else if ch == "-" || ch == "_" || ch == " " {
-                if !prevDash && !out.isEmpty {
-                    out.append("-")
-                    prevDash = true
-                }
+        for scalar in raw.unicodeScalars {
+            let lower: UnicodeScalar
+            if scalar.value >= 0x41 && scalar.value <= 0x5A {
+                lower = UnicodeScalar(scalar.value + 32)!
+            } else {
+                lower = scalar
+            }
+            let v = lower.value
+            let isAsciiAlnum = (v >= 0x30 && v <= 0x39) || (v >= 0x61 && v <= 0x7A)
+            if isAsciiAlnum || v == 0x2E /* '.' */ {
+                out.unicodeScalars.append(lower)
+            } else if !out.hasSuffix("-") {
+                out.append("-")
             }
         }
-        while out.hasSuffix("-") { out.removeLast() }
+        while let first = out.first, first == "-" || first == "." {
+            out.removeFirst()
+        }
+        while let last = out.last, last == "-" || last == "." {
+            out.removeLast()
+        }
         return out
     }
 
@@ -398,13 +446,27 @@ enum Validation {
     }
 }
 
+/// Narrow observable subset for the menu bar icon so unrelated model updates
+/// (download progress, selections, logs) never redraw the status item.
+@MainActor
+final class MenuBarStatus: ObservableObject {
+    @Published var running = false
+    @Published var dot = false
+    @Published var sharedCount = 0
+    @Published var notInstalled = false
+}
+
 // MARK: - Talking to `bird`
 
 /// All state comes from `bird state`, and every change goes through the
 /// normal `bird` commands, so the app never touches Bird's files itself.
 @MainActor
 final class BirdModel: ObservableObject {
-    @Published private(set) var state: BirdState?
+    let menuStatus = MenuBarStatus()
+
+    @Published private(set) var state: BirdState? {
+        didSet { syncMenuStatus() }
+    }
     /// Downloadable PHP versions, loaded on demand (network).
     @Published private(set) var available: [AvailablePhp]?
     @Published private(set) var availableError: String?
@@ -434,7 +496,9 @@ final class BirdModel: ObservableObject {
     @Published var mailDraft: String?
 
     // Updates (checked, never installed, on launch; installing is a click).
-    @Published private(set) var update: UpdateInfo?
+    @Published private(set) var update: UpdateInfo? {
+        didSet { syncMenuStatus() }
+    }
     @Published private(set) var checkingForUpdate = false
     @Published private(set) var lastUpdateCheck: Date?
     @Published private(set) var updateError: String?
@@ -481,7 +545,19 @@ final class BirdModel: ObservableObject {
 
     /// There is no `bird` to talk to: Bird.app is here but Bird's installer
     /// has not run (or ~/.bird was removed). The window says so.
-    @Published private(set) var notInstalled = false
+    @Published private(set) var notInstalled = false {
+        didSet { syncMenuStatus() }
+    }
+
+    private func syncMenuStatus() {
+        let running = state?.running == true
+        let sharedCount = state?.activeTunnels.count ?? 0
+        let dot = updateWaiting || sharedCount > 0
+        if menuStatus.running != running { menuStatus.running = running }
+        if menuStatus.dot != dot { menuStatus.dot = dot }
+        if menuStatus.sharedCount != sharedCount { menuStatus.sharedCount = sharedCount }
+        if menuStatus.notInstalled != notInstalled { menuStatus.notInstalled = notInstalled }
+    }
 
     private var openedWindowUnasked = false
     private var mainWindowOpen = false
@@ -498,16 +574,43 @@ final class BirdModel: ObservableObject {
         return true
     }
 
+    /// Switches to `.regular` before SwiftUI opens the main window so macOS
+    /// brings it cleanly in front of other apps when transitioning from `.accessory`.
+    func prepareToShowMainWindow() {
+        mainWindowOpen = true
+        updateActivationPolicy()
+        activateMainWindow()
+    }
+
     func setMainWindowOpen(_ open: Bool) {
         mainWindowOpen = open
         updateActivationPolicy()
         if open {
-            NSApp.activate(ignoringOtherApps: true)
+            activateMainWindow()
+        }
+    }
+
+    private func activateMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.mainWindowOpen else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                if let win = NSApp.windows.first(where: {
+                    $0.identifier?.rawValue == "main" || $0.title == "Bird"
+                }) {
+                    if win.isMiniaturized { win.deminiaturize(nil) }
+                    win.makeKeyAndOrderFront(nil)
+                }
+            }
         }
     }
 
     private func updateActivationPolicy() {
-        NSApp.setActivationPolicy(mainWindowOpen || progressPanelOpen ? .regular : .accessory)
+        let desired: NSApplication.ActivationPolicy = (mainWindowOpen || progressPanelOpen) ? .regular : .accessory
+        if NSApp.activationPolicy() != desired {
+            NSApp.setActivationPolicy(desired)
+        }
     }
 
     /// Started to render an image and exit (see `Snapshot`).
@@ -519,10 +622,16 @@ final class BirdModel: ObservableObject {
     private var doctorQueued = false
     private var availableTask: Task<Void, Never>?
     private var availableQueued = false
+    private var updateCheckTask: Task<Void, Never>?
     private var lastStateData: Data?
-    /// Tracks active shared sites to notice if `cloudflared` dies unexpectedly.
+    /// Tracks active shared sites to notice if `cloudflared` dies unexpectedly
+    /// (for daemons that report `dropped_tunnels`, `seenDropIds` is authoritative).
     private var knownTunnels: Set<String> = []
     private var userUnshared: Set<String> = []
+    private var seenDropIds: Set<Int> = []
+    private var updateTimer: Timer?
+    private var refreshTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
 
     /// The error refresh itself showed (Bird missing, `bird state` failing),
     /// which a successful refresh clears. Any other error (a failed command:
@@ -544,7 +653,7 @@ final class BirdModel: ObservableObject {
         let onStart: (@MainActor () -> Void)?
         let onLine: (@Sendable (String) -> Void)?
         let beforeRefresh: (@MainActor () -> Void)?
-        let then: (() async -> Void)?
+        let then: ((Result) async -> Void)?
         let onFinish: (@MainActor () -> Void)?
         let completion: ((Result) -> Void)?
     }
@@ -581,14 +690,39 @@ final class BirdModel: ObservableObject {
         guard !Self.isSnapshot else { return }
         // A menu bar app runs for weeks: look again once a day (the timer
         // ticks hourly so a sleeping Mac catches up soon after waking).
-        Timer.scheduledTimer(withTimeInterval: 60 * 60, repeats: true) { [weak self] _ in
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 60 * 60, repeats: true) { [weak self] _ in
             Task { await self?.checkIfDue() }
         }
         // The menu is a native menu that can't refresh when it opens. Instead
         // of polling, refresh when Bird's directories change (see
         // watchDirectories); this rare look is only a safety net.
-        Timer.scheduledTimer(withTimeInterval: 5 * 60, repeats: true) { [weak self] _ in
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 5 * 60, repeats: true) { [weak self] _ in
             Task { await self?.refresh() }
+        }
+        // Refresh state and check updates promptly after Mac wakes from sleep
+        // (tunnels and daemon state often change while asleep).
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refresh()
+                await self?.checkIfDue()
+            }
+        }
+    }
+
+    deinit {
+        updateTimer?.invalidate()
+        refreshTimer?.invalidate()
+        updateLogTimer?.invalidate()
+        pendingRefresh?.cancel()
+        for source in watchers.values {
+            source.cancel()
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
     }
 
@@ -664,12 +798,27 @@ final class BirdModel: ObservableObject {
         guard next.running else {
             knownTunnels = []
             userUnshared = []
+            seenDropIds = []
             return
         }
         let active = Set((next.daemon?.tunnels ?? []).map(\.site))
+        if let reported = next.daemon?.droppedTunnels {
+            // Daemon explicitly reports unexpected cloudflared exits with monotonic
+            // IDs, so intentional `bird unshare` from the terminal never false-alerts.
+            let fresh = reported.filter { !seenDropIds.contains($0.id) }
+            if !fresh.isEmpty {
+                seenDropIds.formUnion(fresh.map(\.id))
+                let domains = Set(fresh.map(\.site)).sorted().map { next.domain(forTunnel: $0) }.joined(separator: ", ")
+                error = "Sharing stopped unexpectedly for \(domains). Open the log for details."
+            }
+            knownTunnels = active
+            userUnshared.formIntersection(active)
+            return
+        }
+        // Fallback for older daemons that do not emit `dropped_tunnels`.
         let dropped = knownTunnels.subtracting(active).subtracting(userUnshared)
         if !dropped.isEmpty {
-            let domains = dropped.sorted().map { "\($0).\(next.tld)" }.joined(separator: ", ")
+            let domains = dropped.sorted().map { next.domain(forTunnel: $0) }.joined(separator: ", ")
             error = "Sharing stopped unexpectedly for \(domains). Open the log for details."
         }
         knownTunnels = active
@@ -705,9 +854,11 @@ final class BirdModel: ObservableObject {
             guard fd >= 0 else { continue }  // not there yet; tried again after the next refresh
             let source = DispatchSource.makeFileSystemObjectSource(
                 fileDescriptor: fd, eventMask: [.write, .delete, .rename], queue: .main)
-            source.setEventHandler { [weak self] in
+            // Capture source weakly to avoid a retain cycle that would keep the
+            // DispatchSource alive and leak the O_EVTONLY descriptor.
+            source.setEventHandler { [weak self, weak source] in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    guard let self, let source else { return }
                     if !source.data.isDisjoint(with: DispatchSource.FileSystemEvent([.delete, .rename])) {
                         // The directory itself went away; watch it again once it's back.
                         source.cancel()
@@ -750,6 +901,19 @@ final class BirdModel: ObservableObject {
         fromMenu: Bool = false,
         then: (() async -> Void)? = nil
     ) {
+        performWithResult(args, activity: activity, cwd: cwd, timeout: timeout, fromMenu: fromMenu) { _ in
+            await then?()
+        }
+    }
+
+    private func performWithResult(
+        _ args: [String],
+        activity: String? = nil,
+        cwd: URL? = nil,
+        timeout: TimeInterval? = defaultCommandTimeout,
+        fromMenu: Bool = false,
+        then: ((Result) async -> Void)? = nil
+    ) {
         enqueue(QueuedCommand(
             args: args,
             activity: activity,
@@ -789,7 +953,7 @@ final class BirdModel: ObservableObject {
                 onStart: nil,
                 onLine: nil,
                 beforeRefresh: nil,
-                then: then,
+                then: then.map { cb in { _ in await cb() } },
                 onFinish: nil,
                 completion: { continuation.resume(returning: $0) }))
         }
@@ -847,7 +1011,7 @@ final class BirdModel: ObservableObject {
         }
         cmd.beforeRefresh?()
         await refresh()
-        await cmd.then?()
+        await cmd.then?(result)
         cmd.onFinish?()
         cmd.completion?(result)
     }
@@ -869,7 +1033,10 @@ final class BirdModel: ObservableObject {
     func unshare(_ name: String, fromMenu: Bool = false) {
         guard closing.insert(name).inserted else { return }
         userUnshared.insert(name)
-        perform(["unshare", "--", name], fromMenu: fromMenu) {
+        performWithResult(["unshare", "--", name], fromMenu: fromMenu) { result in
+            if result.status != 0 {
+                self.userUnshared.remove(name)
+            }
             self.closing.remove(name)
         }
     }
@@ -880,7 +1047,10 @@ final class BirdModel: ObservableObject {
         let added = names.filter { closing.insert($0).inserted }
         guard !added.isEmpty else { return }
         userUnshared.formUnion(added)
-        perform(["unshare", "--all"], fromMenu: fromMenu) {
+        performWithResult(["unshare", "--all"], fromMenu: fromMenu) { result in
+            if result.status != 0 {
+                self.userUnshared.subtract(added)
+            }
             self.closing.subtract(added)
         }
     }
@@ -996,8 +1166,10 @@ final class BirdModel: ObservableObject {
                 progress.fraction = nil
                 self.phpProgress = progress
             },
-            then: { [weak self] in
-                afterCommand?()
+            then: { [weak self] result in
+                if result.status == 0 {
+                    afterCommand?()
+                }
                 await self?.loadAvailable()
             },
             onFinish: { [weak self] in
@@ -1054,9 +1226,9 @@ final class BirdModel: ObservableObject {
             availableBannerError = nil
         }
         available = full.phpAvailable
-        updates = Dictionary(uniqueKeysWithValues: full.phpVersions.compactMap { v in
-            v.update.map { (v.minor, $0) }
-        })
+        updates = Dictionary(
+            full.phpVersions.compactMap { v in v.update.map { (v.minor, $0) } },
+            uniquingKeysWith: { _, latest in latest })
     }
 
     func runDoctor() async {
@@ -1100,6 +1272,12 @@ final class BirdModel: ObservableObject {
         perform(["add-to-path"]) { await self.runDoctor() }
     }
 
+    /// Terminal used for `.command` repair scripts (falls back to Terminal.app
+    /// when the user's chosen terminal does not execute `.command` files).
+    var repairTerminal: TerminalApp {
+        terminal.runsCommandFiles ? terminal : .standard
+    }
+
     /// Runs `bird install` in the terminal, where it can ask for a password:
     /// it sets up DNS, the service and the certificate authority again. Waits
     /// at the end, as iTerm closes a window whose command is done.
@@ -1121,7 +1299,7 @@ final class BirdModel: ObservableObject {
             self.error = "Could not start the repair: \(error.localizedDescription)"
             return
         }
-        open(file, in: terminal)
+        open(file, in: repairTerminal)
     }
 
     // The service is a system launchd job (launchd binds ports 80/443 as
@@ -1129,16 +1307,36 @@ final class BirdModel: ObservableObject {
     // goes through macOS's administrator prompt. Only the constants below
     // ever reach that root shell: never a path, site name or other input.
 
+    /// Whether the currently running daemon is managed by launchd (true) vs
+    /// started directly in a terminal via `bird daemon` (false).
+    var runningAsService: Bool {
+        guard let state, let daemon = state.daemon else { return state?.serviceInstalled ?? false }
+        return daemon.isService(installed: state.serviceInstalled)
+    }
+
     func startService(fromMenu: Bool = false) {
-        // Right after a stop, launchd may still be unloading the job; retry.
+        // Re-enable in case Background Activity was toggled off in System
+        // Settings, and retry up to 5 times while launchd finishes unloading.
+        let label = Self.launchdLabel
         let plist = Self.plist
-        runAsAdmin(
-            "/bin/launchctl bootstrap system \(plist) || { sleep 1; /bin/launchctl bootstrap system \(plist); }",
-            expectRunning: true,
-            fromMenu: fromMenu)
+        let shell = """
+            /bin/launchctl enable system/\(label) 2>/dev/null || true; \
+            for i in 1 2 3 4 5; do \
+              /bin/launchctl bootstrap system \(plist) && exit 0; \
+              /bin/launchctl print system/\(label) >/dev/null 2>&1 && exit 0; \
+              [ "$i" -lt 5 ] && /bin/sleep 1; \
+            done; exit 1
+            """
+        runAsAdmin(shell, expectRunning: true, fromMenu: fromMenu)
     }
 
     func stopService(fromMenu: Bool = false) {
+        // A foreground daemon (`bird daemon`) stops over its control socket
+        // with no administrator prompt needed.
+        if !runningAsService {
+            perform(["stop"], fromMenu: fromMenu)
+            return
+        }
         runAsAdmin(
             "/bin/launchctl bootout system/\(Self.launchdLabel)",
             expectRunning: false,
@@ -1300,7 +1498,8 @@ final class BirdModel: ObservableObject {
     /// version from the previous channel, and immediately checks for updates.
     func setUpdateChannel(_ channel: String) {
         let normalized = channel == "nightly" ? "nightly" : "stable"
-        perform(["self-update", "--set-channel", normalized]) {
+        performWithResult(["self-update", "--set-channel", normalized]) { result in
+            guard result.status == 0 else { return }
             self.skippedVersion = nil
             self.update = nil
             self.updateError = nil
@@ -1319,6 +1518,7 @@ final class BirdModel: ObservableObject {
         get { UserDefaults.standard.string(forKey: Self.skippedKey) }
         set {
             UserDefaults.standard.set(newValue, forKey: Self.skippedKey)
+            syncMenuStatus()
             objectWillChange.send()
         }
     }
@@ -1442,23 +1642,38 @@ final class BirdModel: ObservableObject {
     }
 
     func checkForUpdates() async {
-        // Nothing to ask before Bird is installed.
-        guard !checkingForUpdate, FileManager.default.isExecutableFile(atPath: bird.path) else { return }
-        checkingForUpdate = true
-        defer { checkingForUpdate = false }
-        let result = await Self.run(bird, ["self-update", "--check", "--json"], timeout: Self.networkTimeout)
-        if result.status == 0, let data = result.out.data(using: .utf8),
-           let info = try? JSONDecoder().decode(UpdateInfo.self, from: data)
-        {
-            update = info
-            updateError = nil
-            lastUpdateCheck = Date()
-            UserDefaults.standard.set(lastUpdateCheck, forKey: Self.lastCheckKey)
-        } else {
-            var message = result.err.trimmingCharacters(in: .whitespacesAndNewlines)
-            if message.hasPrefix("error: ") { message.removeFirst("error: ".count) }
-            updateError = message.isEmpty ? "Could not check for updates" : message
+        // Share an in-flight check so interactive "Check for Updates…" awaits
+        // its real result instead of falsely showing "You're up to date!".
+        if let existing = updateCheckTask {
+            await existing.value
+            return
         }
+        // Nothing to ask before Bird is installed.
+        guard FileManager.default.isExecutableFile(atPath: bird.path) else { return }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.checkingForUpdate = true
+            defer {
+                self.checkingForUpdate = false
+                self.updateCheckTask = nil
+            }
+            let result = await Self.run(self.bird, ["self-update", "--check", "--json"], timeout: Self.networkTimeout)
+            if result.cancelled { return }
+            if result.status == 0, let data = result.out.data(using: .utf8),
+               let info = try? JSONDecoder().decode(UpdateInfo.self, from: data)
+            {
+                self.update = info
+                self.updateError = nil
+                self.lastUpdateCheck = Date()
+                UserDefaults.standard.set(self.lastUpdateCheck, forKey: Self.lastCheckKey)
+            } else {
+                var message = result.err.trimmingCharacters(in: .whitespacesAndNewlines)
+                if message.hasPrefix("error: ") { message.removeFirst("error: ".count) }
+                self.updateError = message.isEmpty ? "Could not check for updates" : message
+            }
+        }
+        updateCheckTask = task
+        await task.value
     }
 
     /// Runs `bird self-update` on its own: it replaces this app and starts
@@ -1596,10 +1811,16 @@ final class BirdModel: ObservableObject {
     /// so the update doesn't just finish without a word.
     private func confirmFinishedUpdate() {
         guard let version = UserDefaults.standard.string(forKey: Self.installingKey) else { return }
-        UserDefaults.standard.removeObject(forKey: Self.installingKey)
         let runningBird = state?.birdVersion
         let runningApp = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        guard runningBird == version || runningApp == version else { return }
+        let runningNightly: String? = (Bundle.main.object(forInfoDictionaryKey: "BirdNightlyCommit") as? String)
+            .flatMap { $0.count >= 7 ? "nightly-\($0.prefix(7).lowercased())" : nil }
+        let matched = runningBird == version || runningApp == version || runningNightly == version
+        // Only clear once we know the installed version (or the app bundle itself matched);
+        // if initial `bird state` failed transiently, keep it for the next launch/check.
+        guard matched || state != nil else { return }
+        UserDefaults.standard.removeObject(forKey: Self.installingKey)
+        guard matched else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             let alert = Self.makeAlert(
                 title: "Bird \(version) is installed",
@@ -1693,22 +1914,31 @@ final class BirdModel: ObservableObject {
                 state.lock.unlock()
                 return
             }
+            let exited = state.processExited
+            let finishHook = state.finishHook
+            let running = process.isRunning
+            let pid = process.processIdentifier
+            if !exited && !running {
+                // Either not launched yet (record cancellation for the post-run
+                // check) or just exited before terminationHandler acquired the lock
+                // (let terminationHandler report the real exit status).
+                if !isTimeout {
+                    state.cancelled = true
+                }
+                state.lock.unlock()
+                return
+            }
             if isTimeout {
                 state.timedOut = true
             } else {
                 state.cancelled = true
             }
-            let exited = state.processExited
-            let finishHook = state.finishHook
-            let running = process.isRunning
-            let pid = process.processIdentifier
             state.lock.unlock()
             if exited {
                 // Process already exited (e.g. a grandchild kept a pipe open); stop waiting.
                 finishHook?()
                 return
             }
-            guard running else { return }
             process.terminate()
             let kill = DispatchWorkItem {
                 state.lock.lock()
@@ -1746,6 +1976,12 @@ final class BirdModel: ObservableObject {
                     let cancelled = state.cancelled
                     let status = state.terminationStatus
                     state.lock.unlock()
+
+                    if timedOut || cancelled {
+                        // Unblock reader threads immediately if a grandchild kept pipes open.
+                        try? outHandle.close()
+                        try? errHandle.close()
+                    }
 
                     if timedOut {
                         let cmd = ([executable.lastPathComponent] + args).joined(separator: " ")
@@ -1827,8 +2063,11 @@ final class BirdModel: ObservableObject {
                         }
                         var lineBuffer = Data()
                         while true {
-                            let chunk = handle.availableData
-                            if chunk.isEmpty { break }
+                            // Use throwing read(upToCount:) instead of availableData,
+                            // which raises an uncatchable ObjC exception on closed/bad FDs.
+                            guard let chunk = try? handle.read(upToCount: 65536), !chunk.isEmpty else {
+                                break
+                            }
                             state.lock.lock()
                             if isError {
                                 state.errData.append(chunk)

@@ -832,6 +832,7 @@ fn state(available: bool) -> Result<()> {
                 // HTTPS always works; `secure` only adds the HTTP redirect.
                 "url": format!("https://{domain}"),
                 "path": s.path,
+                "path_exists": s.path.is_dir(),
                 "kind": match s.kind { SiteKind::Linked => "linked", SiteKind::Parked => "parked" },
                 "secure": s.secure,
                 "php": php_version,

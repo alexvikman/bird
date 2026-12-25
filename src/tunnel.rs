@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,6 +55,15 @@ pub struct TunnelStatus {
     pub ready: bool,
 }
 
+/// A shared tunnel whose `cloudflared` process exited unexpectedly (not via
+/// `bird unshare`). Each unexpected exit gets a monotonic `id` so the UI alerts
+/// once per drop without false positives when the user unshares from the CLI.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct DroppedTunnel {
+    pub id: u64,
+    pub site: String,
+}
+
 struct Tunnel {
     id: u32,
     url: String,
@@ -90,9 +99,12 @@ struct NamedTunnel {
 pub struct Tunnels {
     open: Mutex<BTreeMap<String, Tunnel>>,
     named: Mutex<Option<NamedTunnel>>,
+    /// Sites whose tunnel exited unexpectedly, mapped to a monotonic drop ID.
+    dropped: Mutex<BTreeMap<String, u64>>,
     /// Held while a tunnel opens or closes, so asking twice doesn't race.
     opening: tokio::sync::Mutex<()>,
     last_id: AtomicU32,
+    last_drop_id: AtomicU64,
 }
 
 impl Tunnels {
@@ -108,6 +120,7 @@ impl Tunnels {
         quick: bool,
     ) -> Result<TunnelStatus> {
         let _opening = self.opening.lock().await;
+        self.clear_dropped(Some(site));
         let named_cfg = (!quick && mail.is_empty()).then(|| {
             let cfg = state.config();
             match (&cfg.share_domain, &cfg.share_tunnel) {
@@ -309,6 +322,7 @@ impl Tunnels {
     pub async fn close(&self, site: Option<&str>) -> Vec<String> {
         // One that is opening right now is closed too.
         let _opening = self.opening.lock().await;
+        self.clear_dropped(site);
         match site {
             Some(site) => {
                 let mut closed = self.close_quick_now(Some(site)).await;
@@ -330,7 +344,11 @@ impl Tunnels {
     /// quick tunnels alone.
     pub async fn close_named(&self) -> Vec<String> {
         let _opening = self.opening.lock().await;
-        self.close_named_now().await
+        let closed = self.close_named_now().await;
+        for site in &closed {
+            self.clear_dropped(Some(site));
+        }
+        closed
     }
 
     async fn close_quick_now(&self, site: Option<&str>) -> Vec<String> {
@@ -428,19 +446,63 @@ impl Tunnels {
         out
     }
 
+    pub fn dropped(&self) -> Vec<DroppedTunnel> {
+        self.dropped
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(site, &id)| DroppedTunnel {
+                id,
+                site: site.clone(),
+            })
+            .collect()
+    }
+
+    fn record_dropped(&self, site: &str) {
+        let id = self.last_drop_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.dropped.lock().unwrap().insert(site.to_string(), id);
+    }
+
+    fn clear_dropped(&self, site: Option<&str>) {
+        let mut dropped = self.dropped.lock().unwrap();
+        match site {
+            Some(site) => {
+                dropped.remove(site);
+            }
+            None => dropped.clear(),
+        }
+    }
+
     /// Forgets a tunnel whose cloudflared is gone, unless the site has been
     /// shared again since.
     fn forget(&self, site: &str, id: u32) {
-        let mut open = self.open.lock().unwrap();
-        if open.get(site).is_some_and(|t| t.id == id) {
-            open.remove(site);
+        let removed = {
+            let mut open = self.open.lock().unwrap();
+            if open.get(site).is_some_and(|t| t.id == id) {
+                open.remove(site).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.record_dropped(site);
         }
     }
 
     fn forget_named(&self, id: u32) {
-        let mut named = self.named.lock().unwrap();
-        if named.as_ref().is_some_and(|n| n.id == id) {
-            named.take();
+        let taken = {
+            let mut named = self.named.lock().unwrap();
+            if named.as_ref().is_some_and(|n| n.id == id) {
+                named.take()
+            } else {
+                None
+            }
+        };
+        if let Some(tunnel) = taken {
+            let sites: Vec<String> = tunnel.sites.lock().unwrap().keys().cloned().collect();
+            for site in sites {
+                self.record_dropped(&site);
+            }
         }
     }
 }
@@ -1415,5 +1477,56 @@ mod tests {
         ] {
             assert!(!is_tunnel_file(other), "{other}");
         }
+    }
+
+    #[test]
+    fn tracks_and_clears_unexpected_tunnel_drops() {
+        let tunnels = Tunnels::default();
+        assert!(tunnels.dropped().is_empty());
+
+        tunnels.record_dropped("alpha");
+        tunnels.record_dropped("beta");
+        let first = tunnels.dropped();
+        assert_eq!(
+            first,
+            vec![
+                DroppedTunnel {
+                    id: 1,
+                    site: "alpha".into()
+                },
+                DroppedTunnel {
+                    id: 2,
+                    site: "beta".into()
+                },
+            ]
+        );
+
+        // Re-dropping a site bumps its monotonic ID so the UI alerts again.
+        tunnels.record_dropped("alpha");
+        assert_eq!(
+            tunnels.dropped(),
+            vec![
+                DroppedTunnel {
+                    id: 3,
+                    site: "alpha".into()
+                },
+                DroppedTunnel {
+                    id: 2,
+                    site: "beta".into()
+                },
+            ]
+        );
+
+        tunnels.clear_dropped(Some("alpha"));
+        assert_eq!(
+            tunnels.dropped(),
+            vec![DroppedTunnel {
+                id: 2,
+                site: "beta".into()
+            }]
+        );
+
+        tunnels.clear_dropped(None);
+        assert!(tunnels.dropped().is_empty());
     }
 }

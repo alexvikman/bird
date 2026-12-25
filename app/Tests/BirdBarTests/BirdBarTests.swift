@@ -56,6 +56,41 @@ struct ValidationTests {
         #expect(Validation.slugify("My App") == "my-app")
         #expect(Validation.slugify("  API_v2  ") == "api-v2")
         #expect(Validation.slugify("api.app") == "api.app")
+        #expect(Validation.slugify(".api.app.") == "api.app")
+        #expect(Validation.slugify("foo/bar+baz") == "foo-bar-baz")
+        #expect(Validation.slugify("räksmörgås") == "r-ksm-rg-s")
+        #expect(Validation.slugify("foo---bar") == "foo-bar")
+    }
+
+    @Test("Site decodes path_exists from JSON without requiring live disk presence")
+    func siteDecodesPathExists() throws {
+        let json = """
+        {
+          "name": "ghost",
+          "domain": "ghost.test",
+          "url": "https://ghost.test",
+          "path": "/nonexistent/path/for/test",
+          "path_exists": true,
+          "kind": "linked",
+          "secure": false,
+          "php": "8.4",
+          "php_source": "global",
+          "php_installed": true
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let site = try decoder.decode(Site.self, from: Data(json.utf8))
+        #expect(site.pathExists == true)
+    }
+
+    @Test("Warp falls back to Terminal.app for .command repair scripts")
+    func terminalCommandFileSupport() {
+        let warp = TerminalApp(id: "dev.warp.Warp-Stable", name: "Warp", url: URL(fileURLWithPath: "/Applications/Warp.app"))
+        let ghostty = TerminalApp(id: "com.mitchellh.ghostty", name: "Ghostty", url: URL(fileURLWithPath: "/Applications/Ghostty.app"))
+        #expect(!warp.runsCommandFiles)
+        #expect(ghostty.runsCommandFiles)
+        #expect(TerminalApp.standard.runsCommandFiles)
     }
 
     @Test("Validates PHP memory and upload limits")
@@ -80,7 +115,7 @@ struct ValidationTests {
     }
 }
 
-@Suite("Update progress and release notes")
+@Suite("Update progress and release notes", .serialized)
 struct UpdateProgressTests {
     @Test("Keeps install step active while Bird.app is downloading")
     func downloadingAppNotDoneYet() {
@@ -211,6 +246,77 @@ struct UpdateProgressTests {
         #expect(model.update?.available == true)
         #expect(model.updateWaiting)
     }
+
+    @Test("Concurrent checkForUpdates callers await the in-flight check instead of returning early")
+    @MainActor
+    func coalescesConcurrentUpdateChecks() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bird-upd-coalesce-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fakeBird = dir.appendingPathComponent("bird")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "self-update" ] && [ "$2" = "--check" ]; then
+          sleep 0.2
+          echo '{"current":"0.4.25","latest":"0.4.26","available":true,"channel":"stable","notes":null,"url":"https://github.com/alexvikman/bird/releases/tag/v0.4.26"}'
+          exit 0
+        fi
+        exit 0
+        """
+        try script.write(to: fakeBird, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBird.path)
+
+        let model = BirdModel(bird: fakeBird, startBackground: false)
+        let first = Task { await model.checkForUpdates() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        // Second caller arrives while first is still running and must wait for its result.
+        await model.checkForUpdates()
+        #expect(model.update?.available == true)
+        #expect(model.update?.latest == "0.4.26")
+        await first.value
+    }
+
+    @Test("Failed setUpdateChannel preserves existing update and skippedVersion")
+    @MainActor
+    func failedSetUpdateChannelDoesNotClearState() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bird-ch-fail-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fakeBird = dir.appendingPathComponent("bird")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "state" ]; then
+          cat <<JSON
+        {"bird_version":"0.4.25","update_channel":"stable","bird_home":"\(dir.path)","log":"\(dir.path)/daemon.log","service_installed":true,"daemon":null,"tld":"test","php":null,"opcache":true,"xdebug":"off","php_versions":[],"php_memory_mb":null,"php_upload_mb":null,"php_available":null,"php_available_error":null,"sites":[],"proxies":[],"share_mail":[],"paths":[]}
+        JSON
+          exit 0
+        fi
+        if [ "$1" = "self-update" ] && [ "$2" = "--set-channel" ]; then
+          echo "permission denied" >&2
+          exit 1
+        fi
+        exit 0
+        """
+        try script.write(to: fakeBird, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBird.path)
+
+        let model = BirdModel(bird: fakeBird, startBackground: false)
+        let savedSkipped = model.skippedVersion
+        defer { model.skippedVersion = savedSkipped }
+
+        await model.refresh()
+        model.skippedVersion = "0.4.99"
+        model.setUpdateChannel("nightly")
+        for _ in 0..<100 where model.busy {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(model.skippedVersion == "0.4.99")
+        #expect(model.error?.contains("permission denied") == true)
+    }
 }
 
 @Suite("Process runner and command queue")
@@ -317,6 +423,113 @@ struct ProcessAndQueueTests {
         try stateJson(tunnels: "[]").write(to: stateFile, atomically: true, encoding: .utf8)
         await model.refresh()
         #expect(model.error?.contains("demo.test") == true)
+    }
+
+    @Test("CLI unshare does not false-alert when daemon reports dropped_tunnels, while real drops alert once")
+    @MainActor
+    func droppedTunnelsDistinguishesCliUnshareFromCrash() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bird-dropped-tunnels-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let stateFile = dir.appendingPathComponent("state.json")
+        let fakeBird = dir.appendingPathComponent("bird")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "state" ]; then
+          cat "\(stateFile.path)"
+          exit 0
+        fi
+        exit 0
+        """
+        try script.write(to: fakeBird, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBird.path)
+
+        func stateJson(tunnels: String, dropped: String) -> String {
+            """
+            {"bird_version":"0.4.28","bird_home":"\(dir.path)","log":"\(dir.path)/daemon.log","service_installed":true,"daemon":{"version":"0.4.28","pid":123,"service":true,"fpm":[],"tunnels":\(tunnels),"dropped_tunnels":\(dropped)},"tld":"test","php":null,"opcache":true,"xdebug":"off","php_versions":[],"php_memory_mb":null,"php_upload_mb":null,"php_available":null,"php_available_error":null,"sites":[],"proxies":[],"share_mail":[],"paths":[]}
+            """
+        }
+
+        let model = BirdModel(bird: fakeBird, startBackground: false)
+        try stateJson(
+            tunnels: #"[{"site":"demo","url":"https://x.trycloudflare.com","mail":[],"ready":true}]"#,
+            dropped: "[]"
+        ).write(to: stateFile, atomically: true, encoding: .utf8)
+        await model.refresh()
+        #expect(model.error == nil)
+
+        // Tunnel disappears cleanly via CLI `bird unshare` (dropped_tunnels stays empty).
+        try stateJson(tunnels: "[]", dropped: "[]").write(to: stateFile, atomically: true, encoding: .utf8)
+        await model.refresh()
+        #expect(model.error == nil)
+
+        // Daemon reports an unexpected cloudflared crash with drop ID 1.
+        try stateJson(tunnels: "[]", dropped: #"[{"id":1,"site":"demo"}]"#)
+            .write(to: stateFile, atomically: true, encoding: .utf8)
+        await model.refresh()
+        #expect(model.error?.contains("demo.test") == true)
+
+        // Dismissing the error should not re-alert for the same drop ID 1.
+        model.error = nil
+        await model.refresh()
+        #expect(model.error == nil)
+    }
+
+    @Test("stopService stops a foreground daemon via `bird stop` without osascript")
+    @MainActor
+    func stopsForegroundDaemonDirectly() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bird-fg-stop-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let stoppedFlag = dir.appendingPathComponent("stopped")
+        let fakeBird = dir.appendingPathComponent("bird")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "state" ]; then
+          if [ -f "\(stoppedFlag.path)" ]; then
+            DAEMON='null'
+          else
+            DAEMON='{"version":"0.4.28","pid":123,"service":false,"fpm":[],"tunnels":[],"dropped_tunnels":[]}'
+          fi
+          cat <<JSON
+        {"bird_version":"0.4.28","bird_home":"\(dir.path)","log":"\(dir.path)/daemon.log","service_installed":true,"daemon":$DAEMON,"tld":"test","php":null,"opcache":true,"xdebug":"off","php_versions":[],"php_memory_mb":null,"php_upload_mb":null,"php_available":null,"php_available_error":null,"sites":[],"proxies":[],"share_mail":[],"paths":[]}
+        JSON
+          exit 0
+        fi
+        if [ "$1" = "stop" ]; then
+          touch "\(stoppedFlag.path)"
+          exit 0
+        fi
+        exit 0
+        """
+        try script.write(to: fakeBird, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeBird.path)
+
+        let model = BirdModel(bird: fakeBird, startBackground: false)
+        await model.refresh()
+        #expect(model.state?.running == true)
+        #expect(!model.runningAsService)
+
+        model.stopService()
+        for _ in 0..<100 where model.state?.running == true || model.busy {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(model.state?.running == false)
+        #expect(FileManager.default.fileExists(atPath: stoppedFlag.path))
+    }
+
+    @Test("MenuBarIcon caches images for identical states")
+    @MainActor
+    func cachesMenuBarIcon() {
+        let first = MenuBarIcon.image(running: true, dot: false, sharedCount: 0)
+        let second = MenuBarIcon.image(running: true, dot: false, sharedCount: 0)
+        let different = MenuBarIcon.image(running: true, dot: true, sharedCount: 1)
+        #expect(first === second)
+        #expect(first !== different)
     }
 
     @Test("Computes shared site/proxy helpers and unshares all without drop error")

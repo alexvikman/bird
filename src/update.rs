@@ -582,14 +582,21 @@ pub fn self_update(check_only: bool, channel_override: Option<UpdateChannel>) ->
         ui::warn("could not refresh coding-agent skill; run `bird skill install` if needed");
     }
 
-    // Bird.app, if it is installed.
+    // Bird.app, if it is installed. Wait to relaunch it until after the daemon
+    // has restarted so the new app doesn't connect mid-restart and show stopped.
+    let mut relaunch_app: Option<PathBuf> = None;
     if let Some(app) = installed_app().filter(|_| cfg!(target_os = "macos")) {
         let arch = TARGET.split('-').next().unwrap_or("aarch64");
         let name = format!("Bird-{asset_ver}-macos-{arch}.app.zip");
         match download_checked(&release, &sums, &name, "Bird.app")
             .and_then(|zip| replace_app(&zip, &app))
         {
-            Ok(()) => ui::ok(format!("updated {}", app.display())),
+            Ok(was_running) => {
+                ui::ok(format!("updated {}", app.display()));
+                if was_running {
+                    relaunch_app = Some(app);
+                }
+            }
             Err(e) => ui::warn(format!("could not update Bird.app: {e:#}")),
         }
     }
@@ -598,8 +605,15 @@ pub fn self_update(check_only: bool, channel_override: Option<UpdateChannel>) ->
     if install::running_as_service() == Some(true) {
         control::restart_service()?;
         ui::ok("restarting the bird daemon with the new version");
+        if relaunch_app.is_some() {
+            wait_for_daemon_after_restart();
+        }
     } else if control::is_running() {
         ui::warn("restart `bird daemon` to run the new version");
+    }
+
+    if let Some(app) = relaunch_app {
+        let _ = Command::new("open").arg(&app).status();
     }
     Ok(())
 }
@@ -624,23 +638,113 @@ fn find_app(from_app: Option<PathBuf>, home: &Path) -> Option<PathBuf> {
         .find(|p| p.join("Contents/MacOS/Bird").is_file())
 }
 
-/// Unpacks a zipped Bird.app next to the installed one and swaps it in,
-/// restarting the app if it was running.
-fn replace_app(zip: &[u8], app: &Path) -> Result<()> {
+/// Briefly waits for the restarted daemon to come back up so a relaunched
+/// Bird.app connects to the new daemon immediately instead of flashing "Stopped".
+fn wait_for_daemon_after_restart() {
+    // Give the old daemon a moment to drop the control socket before probing.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    for _ in 0..30 {
+        if control::is_running() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Removes a directory on Drop so staging folders are never left behind on error.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Replaces `app` with the unpacked bundle `new_app`. Uses an atomic rename in
+/// `app`'s parent directory when writable; falls back to swapping `app/Contents`
+/// inside the user-owned bundle when a non-admin user cannot write `/Applications`.
+fn swap_app_bundle(new_app: &Path, app: &Path) -> Result<()> {
     let parent = app.parent().context("Bird.app has no parent folder")?;
-    let staging = parent.join(".Bird.app.update");
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)?;
-    let zip_path = staging.join("Bird.app.zip");
+    let staged_in_parent = parent.join(".Bird.app.new");
+    let _ = std::fs::remove_dir_all(&staged_in_parent);
+
+    // Move `new_app` beside `app` if possible (same filesystem -> atomic rename).
+    let moved_beside = if std::fs::rename(new_app, &staged_in_parent).is_ok() {
+        true
+    } else if std::fs::create_dir(&staged_in_parent).is_ok() {
+        let _ = std::fs::remove_dir(&staged_in_parent);
+        Command::new("ditto")
+            .arg(new_app)
+            .arg(&staged_in_parent)
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        false
+    };
+
+    if moved_beside {
+        let old = parent.join(".Bird.app.old");
+        let _ = std::fs::remove_dir_all(&old);
+        if std::fs::rename(app, &old).is_ok() {
+            if let Err(e) = std::fs::rename(&staged_in_parent, app) {
+                let _ = std::fs::rename(&old, app);
+                let _ = std::fs::remove_dir_all(&staged_in_parent);
+                return Err(e).context("could not move the new Bird.app into place");
+            }
+            let _ = std::fs::remove_dir_all(&old);
+            return Ok(());
+        }
+        let _ = std::fs::remove_dir_all(&staged_in_parent);
+    }
+
+    // Parent directory (e.g. /Applications for a standard user) is not writable,
+    // but the user owns Bird.app itself: swap Contents inside the bundle.
+    let contents = app.join("Contents");
+    let new_contents = app.join(".Contents.new");
+    let old_contents = app.join(".Contents.old");
+    let _ = std::fs::remove_dir_all(&new_contents);
+    let _ = std::fs::remove_dir_all(&old_contents);
+    let copy_ok = Command::new("ditto")
+        .arg(new_app.join("Contents"))
+        .arg(&new_contents)
+        .status()
+        .context("could not stage new Bird.app/Contents")?
+        .success();
+    if !copy_ok {
+        let _ = std::fs::remove_dir_all(&new_contents);
+        bail!("could not copy new Bird.app/Contents into {}", app.display());
+    }
+    std::fs::rename(&contents, &old_contents)
+        .context("could not move existing Bird.app/Contents aside")?;
+    if let Err(e) = std::fs::rename(&new_contents, &contents) {
+        let _ = std::fs::rename(&old_contents, &contents);
+        let _ = std::fs::remove_dir_all(&new_contents);
+        return Err(e).context("could not move new Bird.app/Contents into place");
+    }
+    let _ = std::fs::remove_dir_all(&old_contents);
+    Ok(())
+}
+
+/// Unpacks a zipped Bird.app in a user-writable staging folder, verifies its
+/// signature, stops any running instance owned by this user, and swaps it in.
+/// Returns whether Bird.app was running and should be reopened after the daemon
+/// finishes restarting.
+fn replace_app(zip: &[u8], app: &Path) -> Result<bool> {
+    let staging_path =
+        std::env::temp_dir().join(format!("bird-app-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging_path);
+    std::fs::create_dir_all(&staging_path)?;
+    let _guard = TempDirGuard(staging_path.clone());
+
+    let zip_path = staging_path.join("Bird.app.zip");
     std::fs::write(&zip_path, zip)?;
     let status = Command::new("ditto")
         .args(["-x", "-k"])
         .arg(&zip_path)
-        .arg(&staging)
+        .arg(&staging_path)
         .status()?;
-    let new_app = staging.join("Bird.app");
+    let new_app = staging_path.join("Bird.app");
     if !status.success() || !new_app.join("Contents/MacOS/Bird").is_file() {
-        let _ = std::fs::remove_dir_all(&staging);
         bail!("the downloaded archive does not contain Bird.app");
     }
     let verified = Command::new("/usr/bin/codesign")
@@ -649,20 +753,23 @@ fn replace_app(zip: &[u8], app: &Path) -> Result<()> {
         .status()
         .context("could not verify Bird.app code signature")?;
     if !verified.success() {
-        let _ = std::fs::remove_dir_all(&staging);
         bail!("the downloaded Bird.app failed code signature verification");
     }
-    // -a: when the app runs this update, it is our ancestor, which pgrep and
-    // pkill skip by default.
+    // Filter by current user (-U) so another user's Bird.app on a shared Mac
+    // is never touched, and -a so an ancestor Bird.app running this update is matched.
+    // SAFETY: geteuid has no preconditions and always returns the effective UID.
+    let uid = unsafe { libc::geteuid() }.to_string();
     let app_running = || {
         Command::new("pgrep")
-            .args(["-a", "-x", "Bird"])
+            .args(["-a", "-U", &uid, "-x", "Bird"])
             .output()
             .is_ok_and(|o| o.status.success())
     };
     let was_running = app_running();
     if was_running {
-        let _ = Command::new("pkill").args(["-a", "-x", "Bird"]).status();
+        let _ = Command::new("pkill")
+            .args(["-a", "-U", &uid, "-x", "Bird"])
+            .status();
         // Opening it again while the old one is still quitting fails
         // (LaunchServices error -600), so wait for it to be gone.
         for _ in 0..50 {
@@ -672,19 +779,8 @@ fn replace_app(zip: &[u8], app: &Path) -> Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
-    let old = parent.join(".Bird.app.old");
-    let _ = std::fs::remove_dir_all(&old);
-    std::fs::rename(app, &old)?;
-    if let Err(e) = std::fs::rename(&new_app, app) {
-        let _ = std::fs::rename(&old, app);
-        return Err(e).context("could not move the new Bird.app into place");
-    }
-    let _ = std::fs::remove_dir_all(&old);
-    let _ = std::fs::remove_dir_all(&staging);
-    if was_running {
-        let _ = Command::new("open").arg(app).status();
-    }
-    Ok(())
+    swap_app_bundle(&new_app, app)?;
+    Ok(was_running)
 }
 
 #[cfg(test)]
@@ -1051,5 +1147,43 @@ mod tests {
     #[test]
     fn knows_its_target() {
         assert!(TARGET.contains("darwin") || TARGET.contains("linux"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn swaps_app_bundle_even_when_parent_dir_is_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "bird-swap-test-{}-{}",
+            std::process::id(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        let apps = base.join("Applications");
+        let app = apps.join("Bird.app");
+        let staging = base.join("staging");
+        let new_app = staging.join("Bird.app");
+
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/Bird"), b"old-v1").unwrap();
+
+        std::fs::create_dir_all(new_app.join("Contents/MacOS")).unwrap();
+        std::fs::write(new_app.join("Contents/MacOS/Bird"), b"new-v2").unwrap();
+
+        // Make parent read-only (simulating /Applications for a non-admin user
+        // who owns Bird.app itself).
+        std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = swap_app_bundle(&new_app, &app);
+        // Restore write permission so cleanup succeeds regardless of test outcome.
+        let _ = std::fs::set_permissions(&apps, std::fs::Permissions::from_mode(0o755));
+        let _guard = TempDirGuard(base);
+
+        res.expect("swap_app_bundle should fall back to swapping Contents");
+        assert_eq!(
+            std::fs::read(app.join("Contents/MacOS/Bird")).unwrap(),
+            b"new-v2"
+        );
+        assert!(!app.join(".Contents.old").exists());
+        assert!(!app.join(".Contents.new").exists());
     }
 }

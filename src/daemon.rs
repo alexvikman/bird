@@ -531,6 +531,7 @@ async fn control_command(state: &Arc<State>, req: &serde_json::Value) -> serde_j
                 "service": state.service.load(std::sync::atomic::Ordering::Relaxed),
                 "fpm": state.fpm.status().await,
                 "tunnels": state.tunnels.status(),
+                "dropped_tunnels": state.tunnels.dropped(),
             })
         }
         Some("reload") => {

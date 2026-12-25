@@ -22,6 +22,10 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/Bird"
 cp "$here/Info.plist" "$app/Contents/Info.plist"
+# Keep CFBundleVersion in sync with CFBundleShortVersionString so macOS
+# LaunchServices and SMAppService always recognize updated builds.
+short_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $short_ver" "$app/Contents/Info.plist"
 # The app icon: icon-art.webp placed on the macOS icon grid by make-icon.swift.
 rm -rf "$here/build/Bird.iconset"
 swift "$here/make-icon.swift" "$here/icon-art.webp" "$here/build/Bird.iconset"
@@ -33,7 +37,7 @@ if [ -z "$bird" ]; then
 fi
 mkdir -p "$app/Contents/Helpers"
 cp "$bird" "$app/Contents/Helpers/bird"
-# Inside out: the app's signature covers the helper's.
-codesign --force --sign - "$app/Contents/Helpers/bird"
+# Inside out: the app's signature covers the helper's (Hardened Runtime on both).
+codesign --force --sign - --options runtime "$app/Contents/Helpers/bird"
 codesign --force --sign - --options runtime "$app"
 echo "built $app"
