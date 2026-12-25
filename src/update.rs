@@ -712,7 +712,10 @@ fn swap_app_bundle(new_app: &Path, app: &Path) -> Result<()> {
         .success();
     if !copy_ok {
         let _ = std::fs::remove_dir_all(&new_contents);
-        bail!("could not copy new Bird.app/Contents into {}", app.display());
+        bail!(
+            "could not copy new Bird.app/Contents into {}",
+            app.display()
+        );
     }
     std::fs::rename(&contents, &old_contents)
         .context("could not move existing Bird.app/Contents aside")?;
@@ -730,8 +733,7 @@ fn swap_app_bundle(new_app: &Path, app: &Path) -> Result<()> {
 /// Returns whether Bird.app was running and should be reopened after the daemon
 /// finishes restarting.
 fn replace_app(zip: &[u8], app: &Path) -> Result<bool> {
-    let staging_path =
-        std::env::temp_dir().join(format!("bird-app-update-{}", std::process::id()));
+    let staging_path = std::env::temp_dir().join(format!("bird-app-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging_path);
     std::fs::create_dir_all(&staging_path)?;
     let _guard = TempDirGuard(staging_path.clone());
