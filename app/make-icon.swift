@@ -1,94 +1,70 @@
-// Builds Bird's app icon from icon-art.webp (a common swift on a plain sky)
-// and writes an .iconset folder (turn it into Bird.icns with
-// `iconutil -c icns`). The sky is keyed out and the bird placed on a warm
-// brown background. Run by build.sh:
-//   swift app/make-icon.swift <icon-art.webp> <out.iconset> [preview.png]
+// Builds Bird's app icon from icon-art.png (a frosted-glass swift on a
+// midnight-navy tile) and writes an .iconset folder (turn it into Bird.icns
+// with `iconutil -c icns`). Run by build.sh:
+//   swift app/make-icon.swift <icon-art.png> <out.iconset> [preview.png]
 import AppKit
 
 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 
-func rgb(_ hex: Int) -> CGColor {
-    CGColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
-            green: CGFloat((hex >> 8) & 0xFF) / 255,
-            blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
-}
-
-/// The bird from `art` on a transparent background. The sky is the colour
-/// along the edges; how much of it a pixel holds follows from how blue it is
-/// compared to the sky (the bird is brown and grey), and that part is
-/// subtracted again so feather edges don't keep a blue fringe.
-func keyOutSky(_ art: CGImage) -> CGImage {
-    let w = art.width, h = art.height
-    let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
-                        bytesPerRow: w * 4, space: srgb,
-                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    ctx.draw(art, in: CGRect(x: 0, y: 0, width: w, height: h))
-    let px = ctx.data!.assumingMemoryBound(to: UInt8.self)
-
-    var sky = [0.0, 0.0, 0.0]
-    var n = 0.0
-    for i in 0..<w {
-        for (x, y) in [(i, 0), (i, h - 1), (0, i * h / w), (w - 1, i * h / w)] {
-            for c in 0..<3 { sky[c] += Double(px[(y * w + x) * 4 + c]) }
-            n += 1
-        }
-    }
-    sky = sky.map { $0 / n }
-    let skyBlueness = sky[2] - sky[0]
-
-    for i in 0..<(w * h) {
-        let p = i * 4
-        let c = (0..<3).map { Double(px[p + $0]) }
-        let key = (c[2] - c[0]) / skyBlueness  // 1 = pure sky, ≤ 0 = bird
-        let alpha = min(1, max(0, (1 - key) / 0.9))
-        if alpha < 0.02 {
-            for k in 0..<4 { px[p + k] = 0 }
-            continue
-        }
-        for k in 0..<3 {
-            // Unmix: c = alpha·bird + (1 − alpha)·sky, stored premultiplied.
-            let bird = min(255, max(0, (c[k] - (1 - alpha) * sky[k]) / alpha))
-            px[p + k] = UInt8(bird * alpha)
-        }
-        px[p + 3] = UInt8(alpha * 255)
-    }
-    return ctx.makeImage()!
-}
-
 /// The icon on a 1024×1024 canvas (y up), following the macOS icon grid:
-/// an 824×824 rounded square with a soft shadow.
-func drawIcon(in ctx: CGContext, bird: CGImage) {
+/// an 824×824 rounded square with a soft shadow and a subtle glass rim.
+func drawIcon(in ctx: CGContext, art: CGImage) {
     let tile = CGRect(x: 100, y: 100, width: 824, height: 824)
     let tilePath = CGPath(roundedRect: tile, cornerWidth: 185, cornerHeight: 185, transform: nil)
 
+    // Soft macOS icon drop shadow.
     ctx.saveGState()
     ctx.setShadow(offset: CGSize(width: 0, height: -10), blur: 28,
-                  color: CGColor(gray: 0, alpha: 0.30))
+                  color: CGColor(gray: 0, alpha: 0.34))
     ctx.addPath(tilePath)
-    ctx.setFillColor(rgb(0xA57F5D))
+    ctx.setFillColor(CGColor(srgbRed: 0.05, green: 0.09, blue: 0.19, alpha: 1))
     ctx.fillPath()
     ctx.restoreGState()
 
+    // Full-bleed midnight-navy artwork clipped to the squircle.
     ctx.saveGState()
     ctx.addPath(tilePath)
     ctx.clip()
-    // Warm brown, lighter in the middle.
-    let background = CGGradient(colorsSpace: srgb,
-                                colors: [rgb(0xD6B08A), rgb(0xC39B75), rgb(0x9E7856)] as CFArray,
-                                locations: [0, 0.55, 1])!
-    ctx.drawRadialGradient(background, startCenter: CGPoint(x: 512, y: 540), startRadius: 0,
-                           endCenter: CGPoint(x: 512, y: 540), endRadius: 600, options: [])
     ctx.interpolationQuality = .high
-    ctx.draw(bird, in: CGRect(x: 152, y: 152, width: 720, height: 720))
+    ctx.draw(art, in: tile)
+
+    // Subtle top-lit inner glass rim so the tile stays crisp on dark and light backgrounds.
+    let rimRect = tile.insetBy(dx: 3, dy: 3)
+    let rimPath = CGPath(roundedRect: rimRect, cornerWidth: 182, cornerHeight: 182, transform: nil)
+    ctx.saveGState()
+    ctx.addPath(rimPath)
+    ctx.setLineWidth(6)
+    ctx.replacePathWithStrokedPath()
+    ctx.clip()
+    let rimGradient = CGGradient(
+        colorsSpace: srgb,
+        colors: [
+            CGColor(srgbRed: 0.78, green: 0.88, blue: 1.0, alpha: 0.36),
+            CGColor(srgbRed: 0.55, green: 0.72, blue: 0.96, alpha: 0.12),
+            CGColor(srgbRed: 0.45, green: 0.62, blue: 0.88, alpha: 0.06),
+        ] as CFArray,
+        locations: [0, 0.45, 1])!
+    ctx.drawLinearGradient(
+        rimGradient,
+        start: CGPoint(x: 512, y: tile.maxY),
+        end: CGPoint(x: 512, y: tile.minY),
+        options: [])
+    ctx.restoreGState()
+
+    // Crisp outer hairline inside the clip.
+    ctx.addPath(tilePath)
+    ctx.setLineWidth(2)
+    ctx.setStrokeColor(CGColor(srgbRed: 0.03, green: 0.05, blue: 0.12, alpha: 0.45))
+    ctx.strokePath()
     ctx.restoreGState()
 }
 
-func render(size: Int, bird: CGImage) -> Data {
+func render(size: Int, art: CGImage) -> Data {
     let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8,
                         bytesPerRow: 0, space: srgb,
                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     ctx.scaleBy(x: CGFloat(size) / 1024, y: CGFloat(size) / 1024)
-    drawIcon(in: ctx, bird: bird)
+    drawIcon(in: ctx, art: art)
     let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
     return rep.representation(using: .png, properties: [:])!
 }
@@ -99,18 +75,18 @@ guard args.count >= 3,
       let art = CGImageSourceCreateImageAtIndex(source, 0, nil)
 else {
     FileHandle.standardError.write(
-        "usage: make-icon.swift <icon-art.webp> <out.iconset> [preview.png]\n".data(using: .utf8)!)
+        "usage: make-icon.swift <icon-art.png> <out.iconset> [preview.png]\n".data(using: .utf8)!)
     exit(2)
 }
-let bird = keyOutSky(art)
+
 let iconset = URL(fileURLWithPath: args[2])
 try FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: true)
 for points in [16, 32, 128, 256, 512] {
-    try render(size: points, bird: bird)
+    try render(size: points, art: art)
         .write(to: iconset.appendingPathComponent("icon_\(points)x\(points).png"))
-    try render(size: points * 2, bird: bird)
+    try render(size: points * 2, art: art)
         .write(to: iconset.appendingPathComponent("icon_\(points)x\(points)@2x.png"))
 }
 if args.count >= 4 {
-    try render(size: 1024, bird: bird).write(to: URL(fileURLWithPath: args[3]))
+    try render(size: 1024, art: art).write(to: URL(fileURLWithPath: args[3]))
 }

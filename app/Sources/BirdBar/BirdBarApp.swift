@@ -160,27 +160,26 @@ enum MenuBarIcon {
         return image
     }
 
-    /// A common swift seen from below (long sickle wings, short forked
-    /// tail), drawn in a 100×100 box and fitted into `rect`.
+    /// Bird's soaring swift silhouette (matching the app icon), drawn in a
+    /// 100×99 box and fitted into `rect`.
     static func swift(in rect: NSRect) -> NSBezierPath {
         let p = NSBezierPath()
         func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: x, y: y) }
-        p.move(to: pt(24.6, 77.2))                                              // beak
-        p.curve(to: pt(31, 79), controlPoint1: pt(26, 79), controlPoint2: pt(28.5, 79.5))
-        p.curve(to: pt(39, 75.5), controlPoint1: pt(34, 78.5), controlPoint2: pt(37, 77))
-        p.curve(to: pt(97.6, 88.9), controlPoint1: pt(54, 85), controlPoint2: pt(81, 92))   // right wing
-        p.curve(to: pt(50.7, 63.5), controlPoint1: pt(81, 82.5), controlPoint2: pt(57, 74))
-        p.curve(to: pt(55, 50), controlPoint1: pt(53, 59), controlPoint2: pt(55, 54))
-        p.curve(to: pt(69, 39), controlPoint1: pt(61, 47), controlPoint2: pt(66, 43))       // tail
-        p.curve(to: pt(57.5, 43.5), controlPoint1: pt(64, 40), controlPoint2: pt(60, 41.5))
-        p.curve(to: pt(60.5, 31.5), controlPoint1: pt(59, 39), controlPoint2: pt(60.5, 35))
-        p.curve(to: pt(46, 52), controlPoint1: pt(54, 38), controlPoint2: pt(49, 46))
-        p.curve(to: pt(3.4, 10.5), controlPoint1: pt(30, 46), controlPoint2: pt(12, 26))    // left wing
-        p.curve(to: pt(27, 66.2), controlPoint1: pt(6, 30), controlPoint2: pt(18, 52))
-        p.curve(to: pt(24.6, 77.2), controlPoint1: pt(25, 70), controlPoint2: pt(23.5, 74)) // throat
+        p.move(to: pt(100, 77.5))                                                       // beak tip
+        p.curve(to: pt(85, 82), controlPoint1: pt(95, 79.5), controlPoint2: pt(91, 82.5))   // head crown
+        p.curve(to: pt(70, 73), controlPoint1: pt(78, 81.5), controlPoint2: pt(73, 76.5))   // nape
+        p.curve(to: pt(20, 99), controlPoint1: pt(57, 89), controlPoint2: pt(40, 96.5))     // rear wing tip
+        p.curve(to: pt(42, 74.5), controlPoint1: pt(31, 91), controlPoint2: pt(39, 83))     // wing notch
+        p.curve(to: pt(0, 69), controlPoint1: pt(28, 76.5), controlPoint2: pt(12, 74.5))    // front wing tip
+        p.curve(to: pt(47, 50.5), controlPoint1: pt(16, 67.5), controlPoint2: pt(34, 62.5)) // wing under-edge
+        p.curve(to: pt(1.5, 20.5), controlPoint1: pt(34, 39), controlPoint2: pt(18, 28))    // upper tail tip
+        p.curve(to: pt(27, 25), controlPoint1: pt(11, 22), controlPoint2: pt(22, 27.5))     // tail fork
+        p.curve(to: pt(16, 0), controlPoint1: pt(24, 18), controlPoint2: pt(19.5, 8))       // lower tail tip
+        p.curve(to: pt(58, 30.5), controlPoint1: pt(26, 13), controlPoint2: pt(40, 26))     // belly
+        p.curve(to: pt(85, 53.5), controlPoint1: pt(73, 34), controlPoint2: pt(81, 43))     // chest
+        p.curve(to: pt(100, 77.5), controlPoint1: pt(89, 64), controlPoint2: pt(92, 74))    // throat
         p.close()
-        // The drawing spans x 3…98, y 10…89; scale it into rect, keeping its shape.
-        let box = NSRect(x: 3, y: 10, width: 95, height: 79)
+        let box = NSRect(x: 0, y: 0, width: 100, height: 99)
         let scale = min(rect.width / box.width, rect.height / box.height)
         var t = AffineTransform()
         t.translate(x: rect.midX - box.midX * scale, y: rect.midY - box.midY * scale)

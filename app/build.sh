@@ -26,9 +26,9 @@ cp "$here/Info.plist" "$app/Contents/Info.plist"
 # LaunchServices and SMAppService always recognize updated builds.
 short_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $short_ver" "$app/Contents/Info.plist"
-# The app icon: icon-art.webp placed on the macOS icon grid by make-icon.swift.
+# The app icon: icon-art.png placed on the macOS icon grid by make-icon.swift.
 rm -rf "$here/build/Bird.iconset"
-swift "$here/make-icon.swift" "$here/icon-art.webp" "$here/build/Bird.iconset"
+swift "$here/make-icon.swift" "$here/icon-art.png" "$here/build/Bird.iconset"
 iconutil -c icns -o "$app/Contents/Resources/Bird.icns" "$here/build/Bird.iconset"
 bird="${BIRD_BINARY:-}"
 if [ -z "$bird" ]; then
